@@ -20,6 +20,8 @@ import sys
 import glob
 import unicodedata
 import ipaddress
+import hashlib
+import hmac
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -405,6 +407,64 @@ def _clamp_tts_pause_ms(val, default=350):
         ms = default
     return max(0, min(2000, ms))
 
+def _get_settings_cipher_keys():
+    """從環境變數（SETTINGS_ENCRYPTION_KEY 或 FLASK_SECRET_KEY）衍生設定加密金鑰與 MAC 金鑰。"""
+    master = os.environ.get('SETTINGS_ENCRYPTION_KEY') or app.secret_key
+    if isinstance(master, str):
+        master_bytes = master.encode('utf-8')
+    else:
+        master_bytes = bytes(master)
+    enc_key = hashlib.sha256(b'settings-enc:' + master_bytes).digest()
+    mac_key = hashlib.sha256(b'settings-mac:' + master_bytes).digest()
+    return enc_key, mac_key
+
+
+def _encrypt_setting_value(plaintext):
+    """將敏感設定值以 SHA-256 CTR + HMAC-SHA256 加密，回傳 enc:v1:... 字串。"""
+    val = (plaintext or '').strip()
+    if not val:
+        return ''
+    if val.startswith('enc:v1:'):
+        return val
+    enc_key, mac_key = _get_settings_cipher_keys()
+    nonce = os.urandom(16)
+    raw = val.encode('utf-8')
+    keystream = bytearray()
+    counter = 0
+    while len(keystream) < len(raw):
+        keystream.extend(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, 'big')).digest())
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(raw, keystream[:len(raw)]))
+    tag = hmac.new(mac_key, b'v1' + nonce + cipher, hashlib.sha256).digest()
+    token = base64.urlsafe_b64encode(nonce + cipher + tag).decode('ascii')
+    return f"enc:v1:{token}"
+
+
+def _decrypt_setting_value(stored):
+    """解密 enc:v1:... 設定值；若為舊版未加密明文則原樣回傳，確保向下相容。"""
+    val = (stored or '').strip()
+    if not val or not val.startswith('enc:v1:'):
+        return val
+    try:
+        blob = base64.urlsafe_b64decode(val[7:].encode('ascii'))
+        if len(blob) < 48:
+            return ''
+        nonce, cipher, tag = blob[:16], blob[16:-32], blob[-32:]
+        enc_key, mac_key = _get_settings_cipher_keys()
+        expected_tag = hmac.new(mac_key, b'v1' + nonce + cipher, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return ''
+        keystream = bytearray()
+        counter = 0
+        while len(keystream) < len(cipher):
+            keystream.extend(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, 'big')).digest())
+            counter += 1
+        plain = bytes(a ^ b for a, b in zip(cipher, keystream[:len(cipher)]))
+        return plain.decode('utf-8')
+    except Exception:
+        return ''
+
+
 def get_system_settings():
     db = get_db()
     cur = db.cursor()
@@ -435,9 +495,9 @@ def get_system_settings():
         'max_interpreting_tokens': int(settings.get('max_interpreting_tokens', '5000')),
         'audio_max_duration_sec': int(settings.get('audio_max_duration_sec', '180')),
         'ms_max_audio_sec': int(settings.get('ms_max_audio_sec', '60')),
-        'gemini_api_key': settings.get('gemini_api_key', os.environ.get('GEMINI_API_KEY', '')),
+        'gemini_api_key': _decrypt_setting_value(settings.get('gemini_api_key')) or os.environ.get('GEMINI_API_KEY', ''),
         'gemini_model': (settings.get('gemini_model', 'gemini-3.8-flash') or 'gemini-3.8-flash').strip(),
-        'ms_speech_key': settings.get('ms_speech_key', os.environ.get('AZURE_SPEECH_KEY', '')),
+        'ms_speech_key': _decrypt_setting_value(settings.get('ms_speech_key')) or os.environ.get('AZURE_SPEECH_KEY', ''),
         'ms_speech_region': settings.get('ms_speech_region', os.environ.get('AZURE_SPEECH_REGION', 'eastasia')),
         'gemini_input_rate_per_1k': float(settings.get('gemini_input_rate_per_1k', '75')),
         'gemini_output_rate_per_1k': float(settings.get('gemini_output_rate_per_1k', '375')),
@@ -5519,9 +5579,9 @@ def update_settings():
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('max_interpreting_tokens', ?)", (max_tokens,))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('audio_max_duration_sec', ?)", (max_duration,))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('ms_max_audio_sec', ?)", (ms_max_audio_sec,))
-    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gemini_api_key', ?)", (gemini_api_key,))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gemini_api_key', ?)", (_encrypt_setting_value(gemini_api_key),))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gemini_model', ?)", (gemini_model,))
-    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('ms_speech_key', ?)", (ms_speech_key,))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('ms_speech_key', ?)", (_encrypt_setting_value(ms_speech_key),))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('ms_speech_region', ?)", (ms_speech_region,))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gemini_input_rate_per_1k', ?)", (gemini_input_rate_per_1k,))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gemini_output_rate_per_1k', ?)", (gemini_output_rate_per_1k,))
