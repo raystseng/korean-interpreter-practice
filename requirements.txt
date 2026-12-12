@@ -1,0 +1,6 @@
+Flask>=2.2.5
+Flask-Login>=0.6.3
+certifi
+edge-tts
+imageio-ffmpeg
+gunicorn>=21.2.0

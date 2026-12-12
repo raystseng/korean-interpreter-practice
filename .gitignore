@@ -1,0 +1,47 @@
+# 資料庫與本機紀錄（含使用者雜湊密碼與系統設定，嚴禁提交）
+database.db
+database.db-shm
+database.db-wal
+*.sqlite
+*.sqlite3
+*.log
+passenger.log
+
+# 前端範本、靜態資源、音檔、使用者錄音與雲端題庫暫存
+templates/
+static/
+staging_gdrive/
+batch_input/
+tmp/
+public/
+
+# 含個人環境、雲端資料夾 ID 或本機伺服器設定之私有腳本與部署忽略檔
+gdrive_exam_pipeline.py
+sync_topics_to_a2.sh
+batch_import.py
+app_mock.py
+mock_azure_speech_response.json
+passenger_wsgi.py
+cpanel_deploy.zip
+DEPLOY_GCP.md
+deploy_gcp.sh
+.dockerignore
+.gcloudignore
+.agents/
+
+# 環境變數與機密金鑰
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+service-account*.json
+
+# Python 與系統暫存檔
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+*.bak
+templates/醜*.html

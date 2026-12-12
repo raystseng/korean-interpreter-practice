@@ -1,0 +1,10 @@
+# Litestream 設定：將 Cloud Run 容器本機 SQLite 持續同步至私密 GCS Bucket
+dbs:
+  - path: /data/database.db
+    replicas:
+      - type: gcs
+        bucket: ${LITESTREAM_BUCKET}
+        path: db/database.db
+        sync-interval: 1s
+        snapshot-interval: 1h
+        retention: 24h
