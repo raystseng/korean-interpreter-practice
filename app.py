@@ -19,6 +19,7 @@ import shutil
 import sys
 import glob
 import unicodedata
+import ipaddress
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -88,8 +89,59 @@ _LAST_CLEANUP_TS = 0.0
 
 
 def _get_client_ip():
+    """取得限流鍵用之來源 IP；IPv6 自動歸一化至 /64 網段，避免暫時性後 64 位元跳動繞過限流。"""
     fwd = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
-    return (fwd or request.remote_addr or 'unknown')[:64]
+    raw_ip = (fwd or request.remote_addr or 'unknown').strip()
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            return str(ipaddress.ip_network(f"{ip_obj}/64", strict=False))
+        return str(ip_obj)
+    except ValueError:
+        return raw_ip[:64]
+
+
+def _summarize_user_agent(ua):
+    """將原始 User-Agent 字串轉為後台易讀的「裝置・瀏覽器」標籤。"""
+    s = (ua or '').strip()
+    if not s:
+        return '-'
+    if 'iPhone' in s:
+        os_name = 'iPhone'
+    elif 'iPad' in s:
+        os_name = 'iPad'
+    elif 'Android' in s:
+        os_name = 'Android'
+    elif 'Macintosh' in s or 'Mac OS X' in s:
+        os_name = 'macOS'
+    elif 'Windows' in s:
+        os_name = 'Windows'
+    elif 'CrOS' in s:
+        os_name = 'Chromebook'
+    elif 'Linux' in s:
+        os_name = 'Linux'
+    else:
+        os_name = '其他裝置'
+
+    if 'Edg/' in s or 'EdgiOS' in s or 'EdgA' in s:
+        browser = 'Edge'
+    elif 'Line/' in s:
+        browser = 'LINE 內建'
+    elif 'Instagram' in s:
+        browser = 'IG 內建'
+    elif 'FBAN' in s or 'FBAV' in s:
+        browser = 'FB 內建'
+    elif 'OPR/' in s or 'Opera' in s:
+        browser = 'Opera'
+    elif 'Firefox/' in s or 'FxiOS' in s:
+        browser = 'Firefox'
+    elif 'CriOS' in s or 'Chrome/' in s:
+        browser = 'Chrome'
+    elif 'Safari/' in s:
+        browser = 'Safari'
+    else:
+        browser = '其他瀏覽器'
+    return f"{os_name}・{browser}"
 
 
 def _is_rate_limited(bucket_key, max_hits=10, window_sec=300):
@@ -3575,7 +3627,7 @@ def admin_dashboard():
 
         _close_stale_user_sessions()
         cur.execute("""
-            SELECT us.id, us.user_id, u.username, us.login_at, us.last_seen_at, us.logout_at, us.logout_reason, us.ip_address,
+            SELECT us.id, us.user_id, u.username, us.login_at, us.last_seen_at, us.logout_at, us.logout_reason, us.ip_address, us.user_agent,
                    CAST((julianday(CASE WHEN us.logout_at IS NOT NULL AND us.logout_at != '' THEN us.logout_at ELSE us.last_seen_at END) - julianday(us.login_at)) * 86400 AS INTEGER) AS duration_sec
             FROM user_sessions us
             JOIN users u ON us.user_id = u.id
@@ -3586,6 +3638,7 @@ def admin_dashboard():
         for sr in cur.fetchall():
             sd = dict(sr)
             sd['duration_label'] = _fmt_duration(sd.get('duration_sec'))
+            sd['device_label'] = _summarize_user_agent(sd.get('user_agent'))
             all_sessions.append(sd)
 
         cur.execute("""
@@ -3610,12 +3663,13 @@ def admin_dashboard():
         # 建立全系統統一時間軸日誌
         for sr in all_sessions:
             reason_txt = '閒置10分鐘自動登出' if sr['logout_reason'] == 'idle_timeout' else ('手動登出' if sr['logout_reason'] == 'manual' else '連線中／未登出')
+            dev_txt = sr.get('device_label') or '-'
             system_event_logs.append({
                 'timestamp': sr['login_at'],
                 'event_type': 'auth',
                 'event_label': '登入／工作階段',
                 'username': sr['username'],
-                'summary': f"登入 IP: {sr['ip_address'] or '-'}・使用時長 {sr['duration_label']}・狀態：{reason_txt}",
+                'summary': f"裝置: {dev_txt}・IP: {sr['ip_address'] or '-'}・使用時長 {sr['duration_label']}・狀態：{reason_txt}",
                 'credits': 0,
                 'is_deleted': False,
                 'deleted_note': '',
