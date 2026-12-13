@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 600
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.4.1').strip() or 'v2.4.1'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.4.2').strip() or 'v2.4.2'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -5224,6 +5224,155 @@ def admin_add_segment(mode, topic_id):
     flash('已為題組成功新增段落')
     return redirect(url_for('admin_dashboard') + f"#{active_tab}")
 
+def _norm_ws_text(s):
+    return re.sub(r'\s+', '', s or '')
+
+
+def _split_target_clauses_with_spans(full_text):
+    """將完整參考譯文依自然標點切分為細粒度子句，回傳 [(start_char, end_char, clause_text), ...]，保證 100% 原字無損。"""
+    full_text = full_text or ''
+    n = len(full_text)
+    if not full_text.strip():
+        return []
+
+    split_ends = []
+    i = 0
+    while i < n:
+        ch = full_text[i]
+        is_punct = ch in '。！？!?，,、；;：\n'
+        if ch == '.':
+            prev_d = (i > 0 and full_text[i - 1].isdigit())
+            next_d = (i + 1 < n and full_text[i + 1].isdigit())
+            if not (prev_d and next_d):
+                is_punct = True
+        if is_punct:
+            j = i + 1
+            while j < n and full_text[j] in '。！？!?.,，、；;：」』"\'）)’”':
+                j += 1
+            split_ends.append(j)
+            i = j
+        else:
+            i += 1
+
+    clauses = []
+    cur = 0
+    for end in split_ends:
+        raw = full_text[cur:end]
+        if raw.strip():
+            lead = len(raw) - len(raw.lstrip())
+            s_idx = cur + lead
+            clauses.append((s_idx, end, full_text[s_idx:end].strip()))
+        cur = end
+
+    if cur < n and full_text[cur:].strip():
+        raw = full_text[cur:]
+        lead = len(raw) - len(raw.lstrip())
+        s_idx = cur + lead
+        clauses.append((s_idx, n, full_text[s_idx:n].strip()))
+
+    if _norm_ws_text(''.join(c[2] for c in clauses)) != _norm_ws_text(full_text):
+        raise ValueError('參考譯文子句切分字元比對異常')
+    return clauses
+
+
+def _align_target_clauses_with_gemini(sources, full_target_text, direction, api_key, primary_model='gemini-3.8-flash'):
+    """使用 Gemini 針對原文句子與參考譯文子句做語意索引配對（零字元更動、零 Fallback）。"""
+    n_src = len(sources)
+    if n_src == 0:
+        return [], 'none'
+    clauses = _split_target_clauses_with_spans(full_target_text)
+    m_cls = len(clauses)
+    if m_cls == 0:
+        return [''] * n_src, 'empty'
+
+    src_block = '\n'.join(f'{i}: {s}' for i, s in enumerate(sources))
+    cls_block = '\n'.join(f'{j}: {c[2]}' for j, c in enumerate(clauses))
+    prompt = (
+        f'你是專業的中韓雙語口譯對齊助手。請將「原文句子（0 到 {n_src - 1}）」與「參考譯文子句（0 到 {m_cls - 1}）」做語意精準配對。\n'
+        f'翻譯方向：{direction}\n\n'
+        f'嚴格規則：\n'
+        f'1. 回傳一個長度剛好為 {n_src} 的 JSON 陣列，第 i 個元素代表原文第 i 句對應的連續譯文子句區間 {{"start": s, "end": e}}（包含 s 與 e）。\n'
+        f'2. 所有區間必須嚴格依序遞增、不可重疊、不可跳過任何子句，且必須完整覆蓋 0 到 {m_cls - 1} 的每一個子句。\n'
+        f'3. 僅當某句原文在譯文中完全被合併或省略時，該句才可填 {{"start": -1, "end": -1}}，否則應盡量讓每句原文都有語意對應的譯文子句。\n'
+        f'4. 請仔細核對語意（例如問候語對問候語、主題介紹對主題介紹），切勿只看句數或順序錯位。\n\n'
+        f'【原文句子（共 {n_src} 句）】\n{src_block}\n\n'
+        f'【參考譯文子句（共 {m_cls} 個子句）】\n{cls_block}\n'
+    )
+    payload = {
+        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+        'generationConfig': {
+            'responseMimeType': 'application/json',
+            'temperature': 0.0,
+        },
+    }
+    data = json.dumps(payload).encode('utf-8')
+    try:
+        import certifi
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ssl_ctx = ssl.create_default_context()
+
+    models = []
+    for m in (primary_model, 'gemini-3.6-flash', 'gemini-2.5-flash'):
+        m_clean = (m or '').strip()
+        if m_clean and m_clean not in models:
+            models.append(m_clean)
+
+    last_err = None
+    for model in models:
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
+        for attempt in range(1, 4):
+            req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=60, context=ssl_ctx) as resp:
+                    obj = json.loads(resp.read().decode('utf-8'))
+                txt = obj['candidates'][0]['content']['parts'][0]['text']
+                arr = json.loads(txt)
+                if not isinstance(arr, list) or len(arr) != n_src:
+                    raise ValueError(f'Length mismatch: expected {n_src}, got {len(arr) if isinstance(arr, list) else type(arr)}')
+
+                expected = 0
+                ranges = []
+                for item in arr:
+                    if not isinstance(item, dict) or 'start' not in item or 'end' not in item:
+                        raise ValueError(f'Invalid item format: {item}')
+                    s = int(item['start'])
+                    e = int(item['end'])
+                    if s == -1 and e == -1:
+                        ranges.append((-1, -1))
+                        continue
+                    if s != expected or e < s or e >= m_cls:
+                        raise ValueError(f'Coverage gap/overlap at expected={expected}, got ({s}, {e}), total={m_cls}')
+                    ranges.append((s, e))
+                    expected = e + 1
+
+                if expected != m_cls:
+                    raise ValueError(f'Incomplete coverage: ended at {expected}, expected {m_cls}')
+
+                results = []
+                for s, e in ranges:
+                    if s == -1:
+                        results.append('')
+                    else:
+                        results.append(full_target_text[clauses[s][0]:clauses[e][1]].strip())
+
+                if _norm_ws_text(''.join(results)) != _norm_ws_text(full_target_text):
+                    raise ValueError('Span reconstruction mismatch')
+                return results, model
+            except urllib.error.HTTPError as he:
+                last_err = f'{model} attempt {attempt} HTTP {he.code}'
+                if he.code in (429, 500, 502, 503, 504):
+                    time.sleep(1.5 * attempt)
+                    continue
+                break
+            except Exception as ex:
+                last_err = f'{model} attempt {attempt}: {ex}'
+                time.sleep(1.0 * attempt)
+                continue
+
+    raise RuntimeError(f'Gemini 語意對齊失敗：{last_err}')
+
+
 @app.route('/admin/segment_sentences/<string:mode>/<int:segment_id>', methods=['GET', 'POST'])
 @login_required
 @admin_required
@@ -5242,7 +5391,7 @@ def admin_segment_sentences(mode, segment_id):
             cur.execute("SELECT direction FROM interpreting_topics WHERE topic_id = ?", (seg['topic_id'],))
             t_row = cur.fetchone()
             cur.execute("""
-                SELECT id, order_index, start_time, end_time, source_text
+                SELECT id, order_index, start_time, end_time, source_text, COALESCE(target_text, '') AS target_text
                 FROM interpreting_sentences
                 WHERE segment_id = ?
                 ORDER BY order_index ASC, start_time ASC
@@ -5306,25 +5455,26 @@ def admin_segment_sentences(mode, segment_id):
         if et <= st:
             et = round(st + 0.1, 3)
         txt = str(it.get('source_text') if it.get('source_text') is not None else (it.get('text') or '')).strip()
-        cleaned.append((idx, st, et, txt))
+        tgt = str(it.get('target_text') or '').strip()
+        cleaned.append((idx, st, et, txt, tgt))
 
     try:
         if mode == 'interpreting':
             cur.execute("DELETE FROM interpreting_sentences WHERE segment_id = ?", (segment_id,))
-            for idx, st, et, txt in cleaned:
+            for idx, st, et, txt, tgt in cleaned:
                 cur.execute("""
-                    INSERT INTO interpreting_sentences (segment_id, order_index, start_time, end_time, source_text)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (segment_id, idx, st, et, txt))
+                    INSERT INTO interpreting_sentences (segment_id, order_index, start_time, end_time, source_text, target_text)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (segment_id, idx, st, et, txt, tgt))
         elif voice_track == 'male':
             male_json = json.dumps([
                 {"order_index": idx, "start_time": st, "end_time": et, "text": txt}
-                for idx, st, et, txt in cleaned
+                for idx, st, et, txt, _tgt in cleaned
             ], ensure_ascii=False)
             cur.execute("UPDATE shadowing_segments SET male_sentence_timings = ? WHERE id = ?", (male_json, segment_id))
         else:
             cur.execute("DELETE FROM shadowing_sentences WHERE segment_id = ?", (segment_id,))
-            for idx, st, et, txt in cleaned:
+            for idx, st, et, txt, _tgt in cleaned:
                 cur.execute("""
                     INSERT INTO shadowing_sentences (segment_id, order_index, start_time, end_time, source_text)
                     VALUES (?, ?, ?, ?, ?)
@@ -5334,6 +5484,133 @@ def admin_segment_sentences(mode, segment_id):
     except Exception as e:
         db.rollback()
         return jsonify({"success": False, "error": f"儲存失敗：{e}"}), 500
+
+
+@app.route('/admin/realign_segment_target_text/<int:segment_id>', methods=['POST'])
+@login_required
+@admin_required
+def admin_realign_segment_target_text(segment_id):
+    settings = get_system_settings()
+    api_key = (settings.get('gemini_api_key') or '').strip()
+    primary_model = (settings.get('gemini_model') or 'gemini-3.8-flash').strip()
+    if not api_key:
+        return jsonify({"success": False, "error": "尚未設定 Gemini API Key，請先至系統設定填入金鑰"}), 400
+
+    db = get_db()
+    cur = db.cursor()
+    seg = cur.execute("""
+        SELECT s.id, s.full_target_text, t.direction
+        FROM interpreting_segments s
+        JOIN interpreting_topics t ON t.topic_id = s.topic_id
+        WHERE s.id = ?
+    """, (segment_id,)).fetchone()
+    if not seg:
+        return jsonify({"success": False, "error": "找不到該口譯段落"}), 404
+
+    payload = request.get_json(silent=True) or {}
+    req_sents = payload.get('sentences')
+    db_sents = cur.execute(
+        "SELECT id, order_index, source_text FROM interpreting_sentences WHERE segment_id = ? ORDER BY order_index ASC, start_time ASC",
+        (segment_id,)
+    ).fetchall()
+    if isinstance(req_sents, list) and req_sents:
+        sources = [str(it.get('source_text') if it.get('source_text') is not None else (it.get('text') or '')).strip() for it in req_sents]
+    else:
+        sources = [(r['source_text'] or '').strip() for r in db_sents]
+
+    if not sources:
+        return jsonify({"success": False, "error": "此段落尚無句子可供對齊"}), 400
+
+    try:
+        targets, used_model = _align_target_clauses_with_gemini(
+            sources,
+            (seg['full_target_text'] or '').strip(),
+            seg['direction'] or 'ko-to-zh',
+            api_key,
+            primary_model=primary_model,
+        )
+        if payload.get('save') and len(db_sents) == len(targets):
+            for row, tgt in zip(db_sents, targets):
+                cur.execute("UPDATE interpreting_sentences SET target_text = ? WHERE id = ?", (tgt, row['id']))
+            db.commit()
+        return jsonify({"success": True, "targets": targets, "model": used_model})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/admin/realign_all_target_texts', methods=['POST'])
+@login_required
+@admin_required
+def admin_realign_all_target_texts():
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    settings = get_system_settings()
+    api_key = (settings.get('gemini_api_key') or '').strip()
+    primary_model = (settings.get('gemini_model') or 'gemini-3.8-flash').strip()
+    if not api_key:
+        return jsonify({"success": False, "error": "尚未設定 Gemini API Key，請先至系統設定填入金鑰"}), 400
+
+    db = get_db()
+    cur = db.cursor()
+    segs = cur.execute("""
+        SELECT s.id, s.topic_id, s.segment_index, s.full_target_text, t.direction
+        FROM interpreting_segments s
+        JOIN interpreting_topics t ON t.topic_id = s.topic_id
+        ORDER BY t.topic_id ASC, s.segment_index ASC
+    """).fetchall()
+
+    tasks = []
+    for seg in segs:
+        sents = cur.execute(
+            "SELECT id, source_text FROM interpreting_sentences WHERE segment_id = ? ORDER BY order_index ASC, start_time ASC",
+            (seg['id'],)
+        ).fetchall()
+        if not sents:
+            continue
+        tasks.append({
+            'segment_id': seg['id'],
+            'topic_id': seg['topic_id'],
+            'segment_index': seg['segment_index'],
+            'direction': seg['direction'] or 'ko-to-zh',
+            'full_target_text': (seg['full_target_text'] or '').strip(),
+            'sent_ids': [r['id'] for r in sents],
+            'sources': [(r['source_text'] or '').strip() for r in sents],
+        })
+
+    def _run_seg(task):
+        targets, used_model = _align_target_clauses_with_gemini(
+            task['sources'],
+            task['full_target_text'],
+            task['direction'],
+            api_key,
+            primary_model=primary_model,
+        )
+        return task, targets, used_model
+
+    succeeded = 0
+    updated_sentences = 0
+    failed = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fut_map = {pool.submit(_run_seg, t): t for t in tasks}
+        for fut in as_completed(fut_map):
+            t = fut_map[fut]
+            try:
+                task, targets, _used_model = fut.result()
+                for sid, tgt in zip(task['sent_ids'], targets):
+                    cur.execute("UPDATE interpreting_sentences SET target_text = ? WHERE id = ?", (tgt, sid))
+                    updated_sentences += 1
+                succeeded += 1
+            except Exception as ex:
+                failed.append(f"{t['topic_id']} seg {t['segment_index']}: {ex}")
+
+    db.commit()
+    return jsonify({
+        "success": len(failed) == 0,
+        "total_segments": len(tasks),
+        "succeeded": succeeded,
+        "updated_sentences": updated_sentences,
+        "failed": failed,
+    })
 
 
 @app.route('/admin/realign_segment_azure_stt/<int:segment_id>', methods=['POST'])
