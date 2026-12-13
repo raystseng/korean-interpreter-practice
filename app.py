@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 600
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.1.0').strip() or 'v2.1.0'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.1.1').strip() or 'v2.1.1'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -785,8 +785,8 @@ def register():
             return render_template('register.html'), 429
         code_input = request.form.get('activation_code', '').strip().upper()
         username = request.form.get('username', '').strip()
-        password = request.form.get('password', '')
-        confirm_password = request.form.get('confirm_password', '')
+        password = request.form.get('password', '').strip()
+        confirm_password = request.form.get('confirm_password', '').strip()
 
         if not code_input or not username or not password:
             flash('請完整填寫開通碼、帳號與密碼', 'danger')
@@ -879,54 +879,71 @@ def logout():
 @login_required
 def update_username():
     new_username = request.form.get('new_username', '').strip()
-    current_password = request.form.get('current_password', '')
-    
+    current_raw = request.form.get('current_password', '')
+    current_password = current_raw.strip()
+
     if not new_username or not current_password:
-        flash('請輸入新的帳號名稱與目前的驗證密碼')
+        flash('請輸入新的帳號名稱與目前的驗證密碼', 'danger')
         return redirect(request.referrer or url_for('index'))
-        
+
     db = get_db()
     cur = db.cursor()
     cur.execute("SELECT password_hash FROM users WHERE id = ?", (current_user.id,))
     user_row = cur.fetchone()
-    
-    if not user_row or not check_password_hash(user_row['password_hash'], current_password):
-        flash('驗證密碼錯誤，變更帳號失敗')
+
+    if not user_row or not (
+        check_password_hash(user_row['password_hash'], current_password)
+        or check_password_hash(user_row['password_hash'], current_raw)
+    ):
+        flash('驗證密碼錯誤，變更帳號失敗', 'danger')
         return redirect(request.referrer or url_for('index'))
-        
+
     try:
         cur.execute("UPDATE users SET username = ? WHERE id = ?", (new_username, current_user.id))
         db.commit()
         current_user.username = new_username
-        flash('帳號名稱變更成功')
+        flash('帳號名稱變更成功', 'success')
     except sqlite3.IntegrityError:
-        flash('該帳號名稱已存在，請使用其他名稱')
-        
+        flash('該帳號名稱已存在，請使用其他名稱', 'danger')
+
     return redirect(request.referrer or url_for('index'))
 
 @app.route('/update_password', methods=['POST'])
 @login_required
 def update_password():
-    old_password = request.form.get('old_password', '')
-    new_password = request.form.get('new_password', '')
-    
+    old_raw = request.form.get('old_password', '')
+    old_password = old_raw.strip()
+    new_password = request.form.get('new_password', '').strip()
+    confirm_password = request.form.get('confirm_password', '').strip()
+
     if len(new_password) < 4:
-        flash('新密碼長度至少需要 4 碼')
+        flash('新密碼長度至少需要 4 碼', 'danger')
         return redirect(request.referrer or url_for('index'))
-        
+
+    if confirm_password != new_password:
+        flash('兩次輸入的新密碼不一致，請重新確認', 'danger')
+        return redirect(request.referrer or url_for('index'))
+
+    if new_password == old_password:
+        flash('新密碼不可與目前舊密碼相同（請留意瀏覽器是否自動填入了舊密碼）', 'danger')
+        return redirect(request.referrer or url_for('index'))
+
     db = get_db()
     cur = db.cursor()
     cur.execute("SELECT password_hash FROM users WHERE id = ?", (current_user.id,))
     user_row = cur.fetchone()
-    
-    if not user_row or not check_password_hash(user_row['password_hash'], old_password):
-        flash('目前舊密碼輸入錯誤')
+
+    if not user_row or not (
+        check_password_hash(user_row['password_hash'], old_password)
+        or check_password_hash(user_row['password_hash'], old_raw)
+    ):
+        flash('目前舊密碼輸入錯誤，密碼未變更', 'danger')
         return redirect(request.referrer or url_for('index'))
-        
+
     new_hash = generate_password_hash(new_password)
     cur.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, current_user.id))
     db.commit()
-    flash('密碼修改成功')
+    flash('密碼修改成功，下次登入請使用新密碼', 'success')
     return redirect(request.referrer or url_for('index'))
 
 # ==================== 前台主頁、使用教學與 30 天紀錄打包下載 ====================

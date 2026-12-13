@@ -4,6 +4,16 @@
 
 ---
 
+## [v2.1.1] - 2026-12-13
+
+### 錯誤修正
+- **修正修改密碼／帳號一致性與瀏覽器自動填入問題**：
+  - 統一 `register()`、`update_username()`、`update_password()` 與 `login()` 的密碼前後空白處理（`.strip()`，並向下相容驗證舊雜湊）。
+  - `#userSettingsModal` 新增「再次確認新密碼」欄位並補齊 `autocomplete="current-password"`／`autocomplete="new-password"`，同時於後端阻擋新舊密碼相同（防止瀏覽器自動填入舊密碼導致誤判更新）。
+  - 前台 Flash 訊息依 `danger`／`success` 分類明確呈現紅／綠提示框，避免錯誤訊息被忽略。
+
+---
+
 ## [v2.1.0] - 2026-12-13
 
 ### 新增與效能優化
