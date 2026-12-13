@@ -86,7 +86,13 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 600
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.1.0').strip() or 'v2.1.0'
 _RATE_LIMIT_BUCKETS = {}
+
+
+@app.context_processor
+def _inject_app_version():
+    return {'app_version': APP_VERSION}
 _LAST_CLEANUP_TS = 0.0
 
 
@@ -301,7 +307,7 @@ def healthz():
     try:
         db = get_db()
         db.execute("SELECT 1").fetchone()
-        return jsonify({"status": "ok"}), 200
+        return jsonify({"status": "ok", "version": APP_VERSION}), 200
     except Exception as e:
         return jsonify({"status": "error", "error": str(e)}), 500
 
