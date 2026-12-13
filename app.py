@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.1').strip() or 'v2.5.1'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.2').strip() or 'v2.5.2'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -1118,6 +1118,7 @@ def history():
         SELECT * FROM (
             SELECT s.id, 'interpreting' AS mode, s.topic_id, s.segment_id, s.mode_type, s.audio_path, s.translation_score AS score, s.ai_feedback, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.created_at,
                    IFNULL(t.title, s.topic_id) AS topic_title,
+                   IFNULL(t.question_no, 0) AS question_no,
                    IFNULL(t.direction, 'ko-to-zh') AS direction,
                    seg.segment_index,
                    IFNULL(seg.segment_title, '') AS segment_title,
@@ -1129,6 +1130,7 @@ def history():
             UNION ALL
             SELECT s.id, 'shadowing' AS mode, s.topic_id, s.segment_id, 'shadowing' AS mode_type, s.audio_path, s.pronunciation_score AS score, word_details AS ai_feedback, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.created_at,
                    IFNULL(t.title, s.topic_id) AS topic_title,
+                   IFNULL(t.question_no, 0) AS question_no,
                    'shadowing' AS direction,
                    seg.segment_index,
                    IFNULL(seg.segment_title, '') AS segment_title,
@@ -1152,6 +1154,7 @@ def history():
                 'mode': sub['mode'],
                 'topic_id': sub['topic_id'],
                 'topic_title': sub['topic_title'],
+                'question_no': int(sub['question_no'] or 0),
                 'direction': sub['direction'],
                 'total_segments': int(sub['total_segments'] or 1),
                 'latest_at': sub['created_at'],
@@ -1340,6 +1343,7 @@ def get_submission_detail(mode, sub_id):
         return jsonify({"success": False, "error": "找不到該筆練習紀錄或無權限檢視"}), 404
 
     topic_title = rec['topic_id']
+    question_no = 0
     direction = 'ko-to-zh'
     source_text = ''
     target_text = ''
@@ -1347,10 +1351,11 @@ def get_submission_detail(mode, sub_id):
     segment_title = ''
     shadowing_context = None
     if mode == 'interpreting':
-        cur.execute("SELECT title, direction FROM interpreting_topics WHERE topic_id = ?", (rec['topic_id'],))
+        cur.execute("SELECT title, direction, IFNULL(question_no, 0) AS question_no FROM interpreting_topics WHERE topic_id = ?", (rec['topic_id'],))
         trow = cur.fetchone()
         if trow:
             topic_title = trow['title'] or topic_title
+            question_no = int(trow['question_no'] or 0)
             direction = (trow['direction'] or 'ko-to-zh').lower()
         if rec['segment_id']:
             cur.execute("SELECT segment_index, segment_title, full_target_text FROM interpreting_segments WHERE id = ?", (rec['segment_id'],))
@@ -1370,10 +1375,12 @@ def get_submission_detail(mode, sub_id):
         if eval_data.get('translation_score') is None and rec['translation_score'] is not None:
             eval_data['translation_score'] = round(float(rec['translation_score']))
     else:
-        cur.execute("SELECT title FROM shadowing_topics WHERE topic_id = ?", (rec['topic_id'],))
+        cur.execute("SELECT title, IFNULL(question_no, 0) AS question_no FROM shadowing_topics WHERE topic_id = ?", (rec['topic_id'],))
         trow = cur.fetchone()
-        if trow and trow['title']:
-            topic_title = trow['title']
+        if trow:
+            if trow['title']:
+                topic_title = trow['title']
+            question_no = int(trow['question_no'] or 0)
         if rec['segment_id']:
             cur.execute("SELECT * FROM shadowing_segments WHERE id = ?", (rec['segment_id'],))
             srow = cur.fetchone()
@@ -1427,6 +1434,7 @@ def get_submission_detail(mode, sub_id):
             "mode": mode,
             "topic_id": rec['topic_id'],
             "topic_title": topic_title,
+            "question_no": question_no,
             "segment_index": segment_index,
             "segment_title": segment_title,
             "direction": direction,
