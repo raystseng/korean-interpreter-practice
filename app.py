@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 600
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.3.1').strip() or 'v2.3.1'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.4.0').strip() or 'v2.4.0'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -5878,14 +5878,15 @@ def admin_import_topic_bundle():
                 counts["interpreting_segments"] += 1
                 for s_idx, sent in enumerate(seg.get('sentences') or [], start=1):
                     cur.execute("""
-                        INSERT INTO interpreting_sentences (segment_id, order_index, start_time, end_time, source_text)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO interpreting_sentences (segment_id, order_index, start_time, end_time, source_text, target_text)
+                        VALUES (?, ?, ?, ?, ?, ?)
                     """, (
                         seg_id,
                         int(sent.get('order_index') or s_idx),
                         float(sent.get('start_time') or 0.0),
                         float(sent.get('end_time') or 0.0),
                         sent.get('source_text') or sent.get('text') or '',
+                        sent.get('target_text') or '',
                     ))
                     counts["interpreting_sentences"] += 1
 
@@ -6498,6 +6499,11 @@ def init_db():
                 cur.execute("ALTER TABLE learning_analysis_reports ADD COLUMN deleted_at TEXT DEFAULT NULL")
             if 'purge_at' not in rep_cols:
                 cur.execute("ALTER TABLE learning_analysis_reports ADD COLUMN purge_at TEXT DEFAULT NULL")
+        cur.execute("PRAGMA table_info(interpreting_sentences)")
+        interp_sent_cols = {row['name'] for row in cur.fetchall()}
+        if 'target_text' not in interp_sent_cols:
+            cur.execute("ALTER TABLE interpreting_sentences ADD COLUMN target_text TEXT DEFAULT ''")
+
         # 建立常用查詢索引以加速首頁與後台日誌載入
         cur.execute("CREATE INDEX IF NOT EXISTS idx_interp_sub_user_topic ON interpreting_submissions (user_id, topic_id, is_deleted)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_shadow_sub_user ON shadowing_submissions (user_id, is_deleted)")
