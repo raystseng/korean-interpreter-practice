@@ -664,27 +664,10 @@ def _add_audio_cache_headers(response):
                     response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
                 else:
                     response.headers['Cache-Control'] = 'private, no-store'
+        elif req_path.startswith('/static/vendor/') and response.status_code == 200:
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
         elif (req_path.startswith('/static/css/') or req_path.startswith('/static/js/')) and response.status_code == 200:
             response.headers['Cache-Control'] = 'public, max-age=86400'
-
-        # 3. Gzip 壓縮（HTML / JSON / CSS / JS，大幅加快頁面與 API 載入）
-        accept_enc = (request.headers.get('Accept-Encoding') or '').lower()
-        if (
-            'gzip' in accept_enc
-            and response.status_code == 200
-            and not response.direct_passthrough
-            and 'Content-Encoding' not in response.headers
-            and response.mimetype in ('text/html', 'application/json', 'text/css', 'application/javascript', 'text/javascript')
-        ):
-            raw_data = response.get_data()
-            if raw_data and len(raw_data) >= 1024:
-                gz_data = _gzip.compress(raw_data, compresslevel=5)
-                response.set_data(gz_data)
-                response.headers['Content-Encoding'] = 'gzip'
-                response.headers['Content-Length'] = str(len(gz_data))
-                vary = response.headers.get('Vary', '')
-                if 'accept-encoding' not in vary.lower():
-                    response.headers['Vary'] = (vary + ', Accept-Encoding').lstrip(', ')
     except Exception:
         pass
     return response
