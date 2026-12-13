@@ -4,6 +4,16 @@
 
 ---
 
+## [v2.5.0] - 2026-12-13
+
+### 新增功能
+- **串接官方雲端帳單實支對照（GCP BigQuery + Azure Cost Management）**：
+  - 後端新增 `/admin/api/official_billing_summary`（10 分鐘快取與手動立即重新同步），以純標準庫透過 Cloud Run Metadata Server 查詢 **GCP BigQuery Billing Export**（Gemini / Generative Language / Vertex AI 本月實支），並透過 OAuth2 Service Principal 查詢 **Azure Cost Management API**（Speech 服務本月實支）。
+  - 後台系統總覽新增「**本月官方帳單實支 vs 系統即時估算**」雙欄對照卡片，並於系統設定新增對應串接欄位（`azure_billing_client_secret` 採對稱加密儲存）。
+  - `deploy_gcp.sh` 同步啟用 `bigquery.googleapis.com` 並為 Cloud Run 執行服務帳號加上 BigQuery 唯讀查詢權限。
+
+---
+
 ## [v2.4.3] - 2026-12-13
 
 ### 錯誤修正與穩定性強化

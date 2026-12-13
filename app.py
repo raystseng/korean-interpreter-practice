@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 600
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.4.3').strip() or 'v2.4.3'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.0').strip() or 'v2.5.0'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -563,6 +563,12 @@ def get_system_settings():
         'tts_default_rate': tts_rate,
         'tts_default_pitch': tts_pitch,
         'tts_default_pause_ms': tts_pause_ms,
+        'gcp_billing_bq_table': (settings.get('gcp_billing_bq_table') or '').strip(),
+        'gcp_billing_project_id': (settings.get('gcp_billing_project_id') or os.environ.get('GOOGLE_CLOUD_PROJECT', '') or '').strip(),
+        'azure_billing_tenant_id': (settings.get('azure_billing_tenant_id') or '').strip(),
+        'azure_billing_client_id': (settings.get('azure_billing_client_id') or '').strip(),
+        'azure_billing_client_secret': _decrypt_setting_value(settings.get('azure_billing_client_secret')) or '',
+        'azure_billing_subscription_id': (settings.get('azure_billing_subscription_id') or '').strip(),
     }
 
 def deduct_system_balance(service_name, credits_spent):
@@ -3894,6 +3900,275 @@ def admin_dashboard():
                            tts_rate_options=TTS_RATE_OPTIONS,
                            tts_pitch_options=TTS_PITCH_OPTIONS)
 
+_OFFICIAL_BILLING_CACHE = {"ts": 0.0, "data": None}
+
+
+def _get_gcp_metadata_token():
+    req = urllib.request.Request(
+        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+        headers={'Metadata-Flavor': 'Google'},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        obj = json.loads(resp.read().decode('utf-8'))
+    return obj['access_token']
+
+
+def _query_gcp_bigquery_gemini_cost(bq_table, project_id=''):
+    clean_table = (bq_table or '').strip().strip('`')
+    if not re.match(r'^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$', clean_table):
+        raise ValueError('BigQuery 帳單表格式應為 project_id.dataset_id.table_name')
+
+    target_project = (project_id or '').strip() or clean_table.split('.', 1)[0]
+    token = _get_gcp_metadata_token()
+
+    tw_now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+    invoice_month = tw_now.strftime('%Y%m')
+
+    sql = f"""
+    SELECT
+      IFNULL(SUM(cost), 0) AS gross_cost,
+      IFNULL(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 0) AS net_cost,
+      ANY_VALUE(currency) AS currency
+    FROM `{clean_table}`
+    WHERE invoice.month = @invoice_month
+      AND (
+        LOWER(service.description) LIKE '%gemini%'
+        OR LOWER(service.description) LIKE '%generative language%'
+        OR LOWER(service.description) LIKE '%vertex ai%'
+      )
+    """
+    payload = {
+        'query': sql,
+        'useLegacySql': False,
+        'parameterMode': 'NAMED',
+        'queryParameters': [
+            {
+                'name': 'invoice_month',
+                'parameterType': {'type': 'STRING'},
+                'parameterValue': {'value': invoice_month},
+            }
+        ],
+    }
+    try:
+        import certifi
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ssl_ctx = ssl.create_default_context()
+
+    url = f'https://bigquery.googleapis.com/bigquery/v2/projects/{urllib.parse.quote(target_project)}/queries'
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=20, context=ssl_ctx) as resp:
+        res_obj = json.loads(resp.read().decode('utf-8'))
+
+    if not res_obj.get('jobComplete', True):
+        raise RuntimeError('BigQuery 查詢尚未完成，請稍後再試')
+
+    rows = res_obj.get('rows') or []
+    gross_cost = 0.0
+    net_cost = 0.0
+    currency = 'USD'
+    if rows:
+        f = rows[0].get('f') or []
+        if len(f) >= 1 and f[0].get('v') is not None:
+            gross_cost = float(f[0]['v'])
+        if len(f) >= 2 and f[1].get('v') is not None:
+            net_cost = float(f[1]['v'])
+        if len(f) >= 3 and f[2].get('v'):
+            currency = str(f[2]['v'])
+
+    return {
+        'ok': True,
+        'configured': True,
+        'month': f'{invoice_month[:4]}-{invoice_month[4:]}',
+        'gross_cost': round(gross_cost, 4),
+        'net_cost': round(net_cost, 4),
+        'currency': currency,
+    }
+
+
+def _query_azure_speech_cost(tenant_id, client_id, client_secret, subscription_id):
+    try:
+        import certifi
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ssl_ctx = ssl.create_default_context()
+
+    token_url = f'https://login.microsoftonline.com/{urllib.parse.quote(tenant_id)}/oauth2/v2.0/token'
+    form_body = urllib.parse.urlencode({
+        'grant_type': 'client_credentials',
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'scope': 'https://management.azure.com/.default',
+    }).encode('utf-8')
+    token_req = urllib.request.Request(
+        token_url,
+        data=form_body,
+        headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        method='POST',
+    )
+    with urllib.request.urlopen(token_req, timeout=15, context=ssl_ctx) as resp:
+        token_obj = json.loads(resp.read().decode('utf-8'))
+    access_token = token_obj['access_token']
+
+    cost_url = (
+        f'https://management.azure.com/subscriptions/{urllib.parse.quote(subscription_id)}'
+        '/providers/Microsoft.CostManagement/query?api-version=2023-11-01'
+    )
+    cost_payload = {
+        'type': 'ActualCost',
+        'timeframe': 'MonthToDate',
+        'dataset': {
+            'granularity': 'None',
+            'aggregation': {
+                'totalCost': {'name': 'Cost', 'function': 'Sum'}
+            },
+            'grouping': [
+                {'type': 'Dimension', 'name': 'ServiceName'}
+            ],
+        },
+    }
+    cost_req = urllib.request.Request(
+        cost_url,
+        data=json.dumps(cost_payload).encode('utf-8'),
+        headers={
+            'Authorization': f'Bearer {access_token}',
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+    with urllib.request.urlopen(cost_req, timeout=20, context=ssl_ctx) as resp:
+        cost_obj = json.loads(resp.read().decode('utf-8'))
+
+    props = cost_obj.get('properties') or {}
+    cols = props.get('columns') or []
+    rows = props.get('rows') or []
+
+    cost_idx = None
+    svc_idx = None
+    cur_idx = None
+    for idx, col in enumerate(cols):
+        cname = (col.get('name') or '').lower()
+        if cname == 'cost' and cost_idx is None:
+            cost_idx = idx
+        elif cname == 'servicename' and svc_idx is None:
+            svc_idx = idx
+        elif cname == 'currency' and cur_idx is None:
+            cur_idx = idx
+
+    speech_cost = 0.0
+    total_cost = 0.0
+    currency = 'USD'
+    for r in rows:
+        val = float(r[cost_idx]) if cost_idx is not None and r[cost_idx] is not None else 0.0
+        svc = str(r[svc_idx] or '').lower() if svc_idx is not None else ''
+        if cur_idx is not None and r[cur_idx]:
+            currency = str(r[cur_idx])
+        total_cost += val
+        if any(k in svc for k in ('speech', 'cognitive', 'ai services')):
+            speech_cost += val
+
+    return {
+        'ok': True,
+        'configured': True,
+        'speech_cost': round(speech_cost, 4),
+        'total_cost': round(total_cost, 4),
+        'currency': currency,
+    }
+
+
+@app.route('/admin/api/official_billing_summary', methods=['GET'])
+@login_required
+@admin_required
+def admin_official_billing_summary():
+    settings = get_system_settings()
+    force_refresh = request.args.get('refresh') == '1'
+
+    tw_now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+    tw_ym = tw_now.strftime('%Y-%m')
+
+    db = get_db()
+    cur = db.cursor()
+    g_credits = cur.execute(
+        "SELECT IFNULL(SUM(credits_cost), 0) FROM api_usage_logs WHERE service_name = 'gemini' AND is_dry_run = 0 AND strftime('%Y-%m', created_at, '+8 hours') = ?",
+        (tw_ym,)
+    ).fetchone()[0] or 0
+    m_credits = cur.execute(
+        "SELECT IFNULL(SUM(credits_cost), 0) FROM api_usage_logs WHERE service_name = 'microsoft_speech' AND is_dry_run = 0 AND strftime('%Y-%m', created_at, '+8 hours') = ?",
+        (tw_ym,)
+    ).fetchone()[0] or 0
+
+    estimated = {
+        'gemini_credits': int(g_credits),
+        'gemini_usd': round(g_credits * 0.00001, 4),
+        'ms_credits': int(m_credits),
+        'ms_usd': round(m_credits * 0.00001, 4),
+    }
+
+    now_ts = time.time()
+    if not force_refresh and _OFFICIAL_BILLING_CACHE['data'] and (now_ts - _OFFICIAL_BILLING_CACHE['ts'] < 600):
+        cached = dict(_OFFICIAL_BILLING_CACHE['data'])
+        cached['estimated'] = estimated
+        cached['from_cache'] = True
+        return jsonify(cached)
+
+    bq_table = settings.get('gcp_billing_bq_table', '').strip()
+    bq_project = settings.get('gcp_billing_project_id', '').strip()
+    if not bq_table:
+        gcp_official = {'configured': False, 'ok': False, 'error': '尚未設定 BigQuery 帳單資料表'}
+    else:
+        try:
+            gcp_official = _query_gcp_bigquery_gemini_cost(bq_table, bq_project)
+        except urllib.error.HTTPError as he:
+            err_body = ''
+            try:
+                err_body = he.read().decode('utf-8', errors='ignore')[:220]
+            except Exception:
+                pass
+            gcp_official = {'configured': True, 'ok': False, 'error': f'GCP HTTP {he.code}: {err_body or he.reason}'}
+        except Exception as ex:
+            gcp_official = {'configured': True, 'ok': False, 'error': str(ex)}
+
+    az_tenant = settings.get('azure_billing_tenant_id', '').strip()
+    az_client = settings.get('azure_billing_client_id', '').strip()
+    az_secret = settings.get('azure_billing_client_secret', '').strip()
+    az_sub = settings.get('azure_billing_subscription_id', '').strip()
+    if not (az_tenant and az_client and az_secret and az_sub):
+        azure_official = {'configured': False, 'ok': False, 'error': '尚未完整設定 Azure Cost Management 憑證'}
+    else:
+        try:
+            azure_official = _query_azure_speech_cost(az_tenant, az_client, az_secret, az_sub)
+        except urllib.error.HTTPError as he:
+            err_body = ''
+            try:
+                err_body = he.read().decode('utf-8', errors='ignore')[:220]
+            except Exception:
+                pass
+            azure_official = {'configured': True, 'ok': False, 'error': f'Azure HTTP {he.code}: {err_body or he.reason}'}
+        except Exception as ex:
+            azure_official = {'configured': True, 'ok': False, 'error': str(ex)}
+
+    result = {
+        'success': True,
+        'month': tw_ym,
+        'synced_at': tw_now.strftime('%Y-%m-%d %H:%M:%S'),
+        'from_cache': False,
+        'estimated': estimated,
+        'gcp_official': gcp_official,
+        'azure_official': azure_official,
+    }
+    _OFFICIAL_BILLING_CACHE['ts'] = now_ts
+    _OFFICIAL_BILLING_CACHE['data'] = result
+    return jsonify(result)
+
+
 @app.route('/admin/unlock_logs', methods=['POST'])
 @login_required
 @admin_required
@@ -5913,6 +6188,13 @@ def update_settings():
     if tts_default_pitch not in _VALID_TTS_PITCHES:
         tts_default_pitch = '+0Hz'
     tts_default_pause_ms = str(_clamp_tts_pause_ms(request.form.get('tts_default_pause_ms', '350'), default=350))
+
+    gcp_billing_bq_table = request.form.get('gcp_billing_bq_table', '').strip().strip('`')
+    gcp_billing_project_id = request.form.get('gcp_billing_project_id', '').strip()
+    azure_billing_tenant_id = request.form.get('azure_billing_tenant_id', '').strip()
+    azure_billing_client_id = request.form.get('azure_billing_client_id', '').strip()
+    azure_billing_client_secret = request.form.get('azure_billing_client_secret', '').strip()
+    azure_billing_subscription_id = request.form.get('azure_billing_subscription_id', '').strip()
     
     db = get_db()
     cur = db.cursor()
@@ -5936,6 +6218,15 @@ def update_settings():
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('tts_default_rate', ?)", (tts_default_rate,))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('tts_default_pitch', ?)", (tts_default_pitch,))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('tts_default_pause_ms', ?)", (tts_default_pause_ms,))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gcp_billing_bq_table', ?)", (gcp_billing_bq_table,))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('gcp_billing_project_id', ?)", (gcp_billing_project_id,))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('azure_billing_tenant_id', ?)", (azure_billing_tenant_id,))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('azure_billing_client_id', ?)", (azure_billing_client_id,))
+    if azure_billing_client_secret:
+        cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('azure_billing_client_secret', ?)", (_encrypt_setting_value(azure_billing_client_secret),))
+    cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('azure_billing_subscription_id', ?)", (azure_billing_subscription_id,))
+    _OFFICIAL_BILLING_CACHE['ts'] = 0.0
+    _OFFICIAL_BILLING_CACHE['data'] = None
     db.commit()
     flash('系統防浪費控制項、點數費率與 AI 模型 API 設定已成功儲存')
     return redirect(url_for('admin_dashboard') + f"#{active_tab}")
