@@ -85,8 +85,8 @@ login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
 
-IDLE_TIMEOUT_SECONDS = 600
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.0').strip() or 'v2.5.0'
+IDLE_TIMEOUT_SECONDS = 1800
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.1').strip() or 'v2.5.1'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -171,7 +171,7 @@ def _clear_rate_limit(bucket_key):
 
 
 def _close_stale_user_sessions():
-    """自動將已超過 10 分鐘無活動且未登出的工作階段收尾，避免後台長期顯示「使用中」。"""
+    """自動將已超過 30 分鐘無活動且未登出的工作階段收尾，避免後台長期顯示「使用中」。"""
     try:
         db = get_db()
         db.execute("""
@@ -303,12 +303,12 @@ def enforce_security_and_idle_timeout():
                 "active": False,
                 "reason": "idle_timeout",
                 "session_expired": True,
-                "error": "閒置超過 10 分鐘，系統已自動登出，請重新登入"
+                "error": "閒置超過 30 分鐘，系統已自動登出，請重新登入"
             }), 401
-        flash('閒置超過 10 分鐘，系統已自動登出，請重新登入')
+        flash('閒置超過 30 分鐘，系統已自動登出，請重新登入')
         return redirect(url_for('login'))
 
-    # 背景狀態輪詢 /api/session_status 不刷新閒置時間，確保 10 分鐘無操作能準時自動登出
+    # 背景狀態輪詢 /api/session_status 不刷新閒置時間，確保 30 分鐘無操作能準時自動登出
     if req_path == '/api/session_status':
         return
 
@@ -930,7 +930,7 @@ def logout():
         logout_user()
     session.clear()
     if reason == 'idle':
-        flash('閒置超過 10 分鐘，系統已自動登出，請重新登入（未送出的錄音草稿已保留於本機）', 'warning')
+        flash('閒置超過 30 分鐘，系統已自動登出，請重新登入（未送出的錄音草稿已保留於本機）', 'warning')
     elif reason == 'kicked':
         flash('您的帳號已在其他裝置登入，本裝置已自動登出（未送出的錄音草稿已保留於本機）', 'warning')
     return redirect(url_for('login'))
@@ -3789,7 +3789,7 @@ def admin_dashboard():
         # 建立全系統統一時間軸日誌
         for sr in all_sessions:
             reason_txt = (
-                '閒置10分鐘自動登出' if sr['logout_reason'] == 'idle_timeout'
+                '閒置30分鐘自動登出' if sr['logout_reason'] == 'idle_timeout'
                 else ('其他裝置登入登出' if sr['logout_reason'] == 'kicked'
                       else ('手動登出' if sr['logout_reason'] == 'manual' else '連線中／未登出'))
             )
