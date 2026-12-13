@@ -4,6 +4,18 @@
 
 ---
 
+## [v2.4.3] - 2026-12-13
+
+### 錯誤修正與穩定性強化
+- **修復錄音停止鍵偶發無反應問題**：
+  - 修正 `startRecordTimer()` 每 500ms 重建按鈕 `innerHTML` 導致 `mousedown`／`mouseup` 之間節點被替換而遺失 `click` 事件的根因，改為僅更新計時文字節點。
+  - 於 `WavAudioRecorder.start()` 補上 `audioCtx.resume()` 防止 Safari 靜音空錄；`toggleInterpRecord()`／`toggleShadowRecord()` 加上防連點鎖與 `try / finally` 狀態必還原機制，並攔截無效空音檔提示重錄。
+  - `uploadTempRecording()` 改為 15 秒逾時保護且失敗不中斷流程；逐句合成試聽優先使用本機 `Blob URL`。
+- **強化送出評估 API 上傳穩定性**：
+  - 新增 `postFormWithRetry()`（95 秒逾時、暫時性網路錯誤或 502/503/504 自動重試一次、401／登入逾時精準提示並保留本機錄音草稿、非 JSON 回應安全降級提示）。
+
+---
+
 ## [v2.4.2] - 2026-12-13
 
 ### 錯誤修正與後台管理功能升級
