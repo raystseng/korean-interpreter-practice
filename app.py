@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 600
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.2.0').strip() or 'v2.2.0'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.3.0').strip() or 'v2.3.0'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -262,9 +262,34 @@ def enforce_security_and_idle_timeout():
     if request.endpoint == 'static':
         return
     if not current_user.is_authenticated:
+        if req_path == '/api/session_status':
+            return jsonify({"active": False, "reason": "unauthenticated"}), 401
         return
     if request.endpoint == 'logout':
         return
+
+    # 3. 單裝置登入檢查（若帳號已在其他裝置登入，立刻登出本裝置）
+    sess_token = session.get('active_session_token') or ''
+    try:
+        db = get_db()
+        row_tok = db.execute("SELECT active_session_token FROM users WHERE id = ?", (current_user.id,)).fetchone()
+        db_token = (row_tok['active_session_token'] or '') if row_tok else ''
+        if db_token and db_token != sess_token:
+            _close_user_session_log(session.get('session_log_id'), reason='kicked')
+            logout_user()
+            session.clear()
+            if req_path.startswith('/api/') or req_path.startswith('/admin/list_gemini_models') or request.is_json:
+                return jsonify({
+                    "success": False,
+                    "active": False,
+                    "reason": "kicked",
+                    "session_expired": True,
+                    "error": "您的帳號已在其他裝置登入，本裝置已自動登出（未送出的錄音草稿已保留於本機）"
+                }), 401
+            flash('您的帳號已在其他裝置登入，本裝置已自動登出（未送出的錄音草稿已保留於本機）', 'warning')
+            return redirect(url_for('login'))
+    except Exception:
+        pass
 
     now_ts = time.time()
     last_ts = session.get('last_activity_ts')
@@ -272,10 +297,20 @@ def enforce_security_and_idle_timeout():
         _close_user_session_log(session.get('session_log_id'), reason='idle_timeout')
         logout_user()
         session.clear()
-        if request.path.startswith('/api/') or request.path.startswith('/admin/list_gemini_models') or request.is_json:
-            return jsonify({"success": False, "error": "閒置超過 10 分鐘，系統已自動登出，請重新登入", "session_expired": True}), 401
+        if req_path.startswith('/api/') or req_path.startswith('/admin/list_gemini_models') or request.is_json:
+            return jsonify({
+                "success": False,
+                "active": False,
+                "reason": "idle_timeout",
+                "session_expired": True,
+                "error": "閒置超過 10 分鐘，系統已自動登出，請重新登入"
+            }), 401
         flash('閒置超過 10 分鐘，系統已自動登出，請重新登入')
         return redirect(url_for('login'))
+
+    # 背景狀態輪詢 /api/session_status 不刷新閒置時間，確保 10 分鐘無操作能準時自動登出
+    if req_path == '/api/session_status':
+        return
 
     session['last_activity_ts'] = now_ts
     sess_log_id = session.get('session_log_id')
@@ -310,6 +345,13 @@ def healthz():
         return jsonify({"status": "ok", "version": APP_VERSION}), 200
     except Exception as e:
         return jsonify({"status": "error", "error": str(e)}), 500
+
+
+@app.route('/api/session_status')
+def api_session_status():
+    if not current_user.is_authenticated:
+        return jsonify({"active": False, "reason": "unauthenticated"}), 401
+    return jsonify({"active": True, "user_id": current_user.id}), 200
 
 @app.teardown_appcontext
 def close_connection(exception):
@@ -751,12 +793,21 @@ def login():
             )
             login_user(user)
             now_ts = time.time()
+            new_sess_token = secrets.token_hex(24)
             session.pop('admin_logs_unlocked_at', None)
+            session['active_session_token'] = new_sess_token
             session['last_activity_ts'] = now_ts
             session['last_db_ping_ts'] = now_ts
             try:
                 db = get_db()
                 s_cur = db.cursor()
+                s_cur.execute("UPDATE users SET active_session_token = ? WHERE id = ?", (new_sess_token, user.id))
+                s_cur.execute("""
+                    UPDATE user_sessions
+                    SET logout_at = last_seen_at,
+                        logout_reason = 'kicked'
+                    WHERE user_id = ? AND (logout_at IS NULL OR logout_at = '')
+                """, (user.id,))
                 s_cur.execute("""
                     INSERT INTO user_sessions (user_id, login_at, last_seen_at, ip_address, user_agent)
                     VALUES (?, datetime('now', 'localtime'), datetime('now', 'localtime'), ?, ?)
@@ -865,14 +916,17 @@ def register():
     return render_template('register.html', prefill_code=prefill_code, prefill_username='')
 
 @app.route('/logout')
-@login_required
 def logout():
     reason = request.args.get('reason', 'manual')
-    _close_user_session_log(session.get('session_log_id'), reason='idle_timeout' if reason == 'idle' else 'manual')
-    logout_user()
+    if current_user.is_authenticated:
+        db_reason = 'idle_timeout' if reason == 'idle' else ('kicked' if reason == 'kicked' else 'manual')
+        _close_user_session_log(session.get('session_log_id'), reason=db_reason)
+        logout_user()
     session.clear()
     if reason == 'idle':
-        flash('閒置超過 10 分鐘，系統已自動登出，請重新登入')
+        flash('閒置超過 10 分鐘，系統已自動登出，請重新登入（未送出的錄音草稿已保留於本機）', 'warning')
+    elif reason == 'kicked':
+        flash('您的帳號已在其他裝置登入，本裝置已自動登出（未送出的錄音草稿已保留於本機）', 'warning')
     return redirect(url_for('login'))
 
 @app.route('/update_username', methods=['POST'])
@@ -3728,7 +3782,11 @@ def admin_dashboard():
 
         # 建立全系統統一時間軸日誌
         for sr in all_sessions:
-            reason_txt = '閒置10分鐘自動登出' if sr['logout_reason'] == 'idle_timeout' else ('手動登出' if sr['logout_reason'] == 'manual' else '連線中／未登出')
+            reason_txt = (
+                '閒置10分鐘自動登出' if sr['logout_reason'] == 'idle_timeout'
+                else ('其他裝置登入登出' if sr['logout_reason'] == 'kicked'
+                      else ('手動登出' if sr['logout_reason'] == 'manual' else '連線中／未登出'))
+            )
             dev_txt = sr.get('device_label') or '-'
             system_event_logs.append({
                 'timestamp': sr['login_at'],
@@ -6343,6 +6401,8 @@ def init_db():
             cur.execute("ALTER TABLE users ADD COLUMN admin_note TEXT DEFAULT ''")
         if 'activation_code' not in user_cols:
             cur.execute("ALTER TABLE users ADD COLUMN activation_code TEXT DEFAULT ''")
+        if 'active_session_token' not in user_cols:
+            cur.execute("ALTER TABLE users ADD COLUMN active_session_token TEXT DEFAULT ''")
         if 'created_at' not in user_cols:
             cur.execute("ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT ''")
         if 'credit_limit' not in user_cols:
