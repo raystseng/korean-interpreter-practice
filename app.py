@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.6').strip() or 'v2.5.6'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.7').strip() or 'v2.5.7'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -308,8 +308,9 @@ def enforce_security_and_idle_timeout():
         flash('閒置超過 30 分鐘，系統已自動登出，請重新登入')
         return redirect(url_for('login'))
 
-    # 背景狀態輪詢 /api/session_status 不刷新閒置時間，確保 30 分鐘無操作能準時自動登出
-    if req_path == '/api/session_status':
+    # 背景狀態輪詢 /api/session_status 僅在前端明確回報有互動/播音/錄音（active=1）時刷新閒置時間，
+    # 否則不刷新，確保 30 分鐘真正無操作能準時自動登出
+    if req_path == '/api/session_status' and request.args.get('active') != '1':
         return
 
     session['last_activity_ts'] = now_ts
