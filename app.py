@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.2').strip() or 'v2.5.2'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.3').strip() or 'v2.5.3'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -1805,7 +1805,7 @@ def analyze_learning_history():
                 "generationConfig": {
                     "temperature": 0.25,
                     "responseMimeType": "application/json",
-                    "maxOutputTokens": 1200,
+                    "maxOutputTokens": 4096,
                     "thinkingConfig": {"thinkingLevel": "low"}
                 }
             }
@@ -2427,6 +2427,7 @@ def extract_gemini_json(resp_json):
     candidates = resp_json.get('candidates') or []
     if not candidates:
         raise ValueError("模型未回傳有效的評分內容")
+    finish_reason = candidates[0].get('finishReason', '')
     parts = (candidates[0].get('content') or {}).get('parts') or []
     text_candidates = []
     for p in parts:
@@ -2441,19 +2442,25 @@ def extract_gemini_json(resp_json):
         if cleaned.startswith('```'):
             cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.IGNORECASE)
             cleaned = re.sub(r'\s*```$', '', cleaned)
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-                return parsed[0]
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            match = re.search(r'\{[\s\S]*\}', cleaned)
-            if match:
-                try:
-                    return json.loads(match.group(0))
-                except Exception:
-                    pass
+        variants = [cleaned, re.sub(r',\s*([}\]])', r'\1', cleaned)]
+        match = re.search(r'\{[\s\S]*\}', cleaned)
+        if match:
+            m_str = match.group(0)
+            variants.append(m_str)
+            variants.append(re.sub(r',\s*([}\]])', r'\1', m_str))
+        for cand_str in variants:
+            try:
+                parsed = json.loads(cand_str, strict=False)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    return parsed[0]
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    raw_snippet = (text_candidates[-1][:300] if text_candidates else '').replace('\n', ' ')
+    print(f"[GeminiJSONError] finishReason={finish_reason} raw_snippet={raw_snippet}")
+    if finish_reason == 'MAX_TOKENS':
+        raise ValueError("模型輸出超過長度上限導致 JSON 截斷")
     raise ValueError("無法解析模型回傳之 JSON 格式")
 
 @app.route('/api/submit_interpreting', methods=['POST'])
@@ -2650,12 +2657,17 @@ def submit_interpreting():
                 "generationConfig": {
                     "temperature": 0.1,
                     "responseMimeType": "application/json",
-                    "maxOutputTokens": 700,
+                    "maxOutputTokens": 2048,
                     "thinkingConfig": {"thinkingLevel": "low"}
                 }
             }
-            resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
-            step1_json = extract_gemini_json(resp1)
+            try:
+                resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
+                step1_json = extract_gemini_json(resp1)
+            except ValueError:
+                payload_step1["generationConfig"]["temperature"] = 0.0
+                resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
+                step1_json = extract_gemini_json(resp1)
             u1 = resp1.get('usageMetadata', {})
             total_in_tokens += int(u1.get('promptTokenCount') or estimated_tokens)
             total_out_tokens += int(u1.get('candidatesTokenCount') or 0) + int(u1.get('thoughtsTokenCount') or 0)
@@ -2672,12 +2684,17 @@ def submit_interpreting():
                 "generationConfig": {
                     "temperature": 0.2,
                     "responseMimeType": "application/json",
-                    "maxOutputTokens": 900,
+                    "maxOutputTokens": 4096,
                     "thinkingConfig": {"thinkingLevel": "low"}
                 }
             }
-            resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
-            step2_json = extract_gemini_json(resp2)
+            try:
+                resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
+                step2_json = extract_gemini_json(resp2)
+            except ValueError:
+                payload_step2["generationConfig"]["temperature"] = 0.0
+                resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
+                step2_json = extract_gemini_json(resp2)
             u2 = resp2.get('usageMetadata', {})
             total_in_tokens += int(u2.get('promptTokenCount') or 0)
             total_out_tokens += int(u2.get('candidatesTokenCount') or 0) + int(u2.get('thoughtsTokenCount') or 0)
