@@ -4,6 +4,15 @@
 
 ---
 
+## [v2.5.4] - 2026-12-14
+
+### 安全性與帳號隔離修正
+- **防止同瀏覽器切換帳號後送出練習寫入錯誤帳號**：
+  - 前端送出逐步口譯與影子跟讀時附帶 `expected_user_id`，後端 `/api/submit_interpreting` 與 `/api/submit_shadowing` 嚴格比對當前登入 `current_user.id`，若發現帳號已遭切換即回傳 `409` 攔截並保留原帳號本機錄音草稿。
+  - `initSessionGuard()` 新增 `expectedUserId` 檢查（含每 30 秒輪詢與切換回分頁 `visibilitychange` 即時偵測），一旦偵測到其他分頁已切換帳號即自動提示並重新整理頁面同步狀態。
+
+---
+
 ## [v2.5.3] - 2026-12-14
 
 ### 錯誤修正

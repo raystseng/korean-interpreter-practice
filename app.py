@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.3').strip() or 'v2.5.3'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.4').strip() or 'v2.5.4'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -351,7 +351,7 @@ def healthz():
 def api_session_status():
     if not current_user.is_authenticated:
         return jsonify({"active": False, "reason": "unauthenticated"}), 401
-    return jsonify({"active": True, "user_id": current_user.id}), 200
+    return jsonify({"active": True, "user_id": current_user.id, "username": current_user.username}), 200
 
 @app.teardown_appcontext
 def close_connection(exception):
@@ -2466,6 +2466,14 @@ def extract_gemini_json(resp_json):
 @app.route('/api/submit_interpreting', methods=['POST'])
 @login_required
 def submit_interpreting():
+    expected_user_id = (request.form.get('expected_user_id') or '').strip()
+    if expected_user_id and str(current_user.id) != expected_user_id:
+        return jsonify({
+            "success": False,
+            "account_switched": True,
+            "error": f"偵測到瀏覽器目前登入帳號已切換為「{current_user.username}」，為避免資料寫入錯誤帳號已攔截本次送出（原帳號錄音仍保留於本機草稿）。請重新整理頁面確認帳號！"
+        }), 409
+
     rem_credits, used_credits, credit_limit = check_and_refresh_user_quota(current_user.id)
     settings = get_system_settings()
     
@@ -3394,6 +3402,14 @@ def _evaluate_shadowing_adaptive(ms_region, ms_key, wav_path, sentences_rows, fa
 @app.route('/api/submit_shadowing', methods=['POST'])
 @login_required
 def submit_shadowing():
+    expected_user_id = (request.form.get('expected_user_id') or '').strip()
+    if expected_user_id and str(current_user.id) != expected_user_id:
+        return jsonify({
+            "success": False,
+            "account_switched": True,
+            "error": f"偵測到瀏覽器目前登入帳號已切換為「{current_user.username}」，為避免資料寫入錯誤帳號已攔截本次送出（原帳號錄音仍保留於本機草稿）。請重新整理頁面確認帳號！"
+        }), 409
+
     rem_credits, used_credits, credit_limit = check_and_refresh_user_quota(current_user.id)
     settings = get_system_settings()
     
