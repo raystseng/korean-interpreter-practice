@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.5').strip() or 'v2.5.5'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.6').strip() or 'v2.5.6'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -2350,6 +2350,17 @@ def _get_ffmpeg_bin():
                 return m
     return None
 
+def _get_audio_duration_sec(file_path, fallback_bytes=0):
+    if file_path and os.path.exists(file_path):
+        try:
+            with wave.open(file_path, 'rb') as wf:
+                fr = wf.getframerate()
+                if fr > 0:
+                    return wf.getnframes() / float(fr)
+        except Exception:
+            pass
+    return (fallback_bytes or 0) / 48000.0
+
 def prepare_gemini_audio_part(wav_full_path):
     ffmpeg_bin = None if os.path.exists('/usr/bin/afconvert') else _get_ffmpeg_bin()
     if os.path.exists('/usr/bin/afconvert') or ffmpeg_bin:
@@ -2358,9 +2369,9 @@ def prepare_gemini_audio_part(wav_full_path):
             fd, tmp_m4a = tempfile.mkstemp(suffix='.m4a')
             os.close(fd)
             if os.path.exists('/usr/bin/afconvert'):
-                cmd = ['/usr/bin/afconvert', '-f', 'm4af', '-d', 'aac', '-b', '32000', '-c', '1', wav_full_path, tmp_m4a]
+                cmd = ['/usr/bin/afconvert', '-f', 'm4af', '-d', 'aac', '-b', '64000', '-c', '1', wav_full_path, tmp_m4a]
             else:
-                cmd = [ffmpeg_bin, '-y', '-i', wav_full_path, '-c:a', 'aac', '-b:a', '32k', '-ac', '1', tmp_m4a]
+                cmd = [ffmpeg_bin, '-y', '-i', wav_full_path, '-c:a', 'aac', '-b:a', '64k', '-ac', '1', tmp_m4a]
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
             if res.returncode == 0 and os.path.exists(tmp_m4a) and os.path.getsize(tmp_m4a) > 256:
                 with open(tmp_m4a, 'rb') as mf:
@@ -2484,20 +2495,23 @@ def submit_interpreting():
     audio_file = request.files.get('audio')
     
     audio_size_bytes = 0
+    phys_audio_path = ''
     if audio_file:
         timestamp = time.strftime('%Y%m%d_%H%M%S')
         sub_filename = f"interp_{current_user.id}_{timestamp}_{os.urandom(3).hex()}.wav"
         file_save_path = os.path.join(app.config['SUBMISSION_FOLDER'], sub_filename)
         audio_file.save(file_save_path)
         audio_path = f"/static/uploads/submissions/{sub_filename}"
+        phys_audio_path = file_save_path
         audio_size_bytes = os.path.getsize(file_save_path)
     elif audio_path and os.path.exists(os.path.join(app.root_path, audio_path.lstrip('/'))):
-        audio_size_bytes = os.path.getsize(os.path.join(app.root_path, audio_path.lstrip('/')))
+        phys_audio_path = os.path.join(app.root_path, audio_path.lstrip('/'))
+        audio_size_bytes = os.path.getsize(phys_audio_path)
         
     if audio_size_bytes < 1024:
         return jsonify({"success": False, "error": "錄音音訊過短或收音無效，已自動攔截"}), 400
         
-    estimated_audio_sec = audio_size_bytes / 32000.0
+    estimated_audio_sec = _get_audio_duration_sec(phys_audio_path, audio_size_bytes)
     estimated_tokens = int(estimated_audio_sec * 32) + 600
     
     if estimated_tokens > settings['max_interpreting_tokens']:
@@ -3297,6 +3311,32 @@ def _merge_azure_chunk_results(chunk_results):
     }
 
 def _evaluate_shadowing_adaptive(ms_region, ms_key, wav_path, sentences_rows, fallback_ref_text):
+    tmp_16k_wav = None
+    eval_wav_path = wav_path
+    try:
+        need_convert = False
+        try:
+            with wave.open(wav_path, 'rb') as wf_chk:
+                if wf_chk.getnchannels() != 1 or wf_chk.getsampwidth() != 2 or wf_chk.getframerate() != 16000:
+                    need_convert = True
+        except Exception:
+            need_convert = True
+
+        if need_convert:
+            fd, tmp_16k_wav = tempfile.mkstemp(suffix='.wav')
+            os.close(fd)
+            _convert_audio_to_wav_16k(wav_path, tmp_16k_wav)
+            eval_wav_path = tmp_16k_wav
+
+        return _evaluate_shadowing_adaptive_16k(ms_region, ms_key, eval_wav_path, sentences_rows, fallback_ref_text)
+    finally:
+        if tmp_16k_wav and os.path.exists(tmp_16k_wav):
+            try:
+                os.remove(tmp_16k_wav)
+            except Exception:
+                pass
+
+def _evaluate_shadowing_adaptive_16k(ms_region, ms_key, wav_path, sentences_rows, fallback_ref_text):
     with wave.open(wav_path, 'rb') as wf:
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -3420,22 +3460,25 @@ def submit_shadowing():
     audio_file = request.files.get('audio')
     
     audio_size_bytes = 0
+    phys_audio_path = ''
     if audio_file:
         timestamp = time.strftime('%Y%m%d_%H%M%S')
         sub_filename = f"shadow_{current_user.id}_{timestamp}_{os.urandom(3).hex()}.wav"
         file_save_path = os.path.join(app.config['SUBMISSION_FOLDER'], sub_filename)
         audio_file.save(file_save_path)
         audio_path = f"/static/uploads/submissions/{sub_filename}"
+        phys_audio_path = file_save_path
         audio_size_bytes = os.path.getsize(file_save_path)
     elif audio_path and os.path.exists(os.path.join(app.root_path, audio_path.lstrip('/'))):
-        audio_size_bytes = os.path.getsize(os.path.join(app.root_path, audio_path.lstrip('/')))
+        phys_audio_path = os.path.join(app.root_path, audio_path.lstrip('/'))
+        audio_size_bytes = os.path.getsize(phys_audio_path)
         
     if audio_size_bytes < 1024:
         return jsonify({"success": False, "error": "跟讀錄音過短或收音無效，已自動攔截"}), 400
         
     duration_sec = int(request.form.get('duration_sec', 0))
     if duration_sec <= 0:
-        duration_sec = max(1, int(audio_size_bytes / 32000.0))
+        duration_sec = max(1, int(round(_get_audio_duration_sec(phys_audio_path, audio_size_bytes))))
         
     if duration_sec > settings['ms_max_audio_sec']:
         return jsonify({"success": False, "error": f"跟讀錄音時長 ({duration_sec} 秒) 超過單次上限 ({settings['ms_max_audio_sec']} 秒)"}), 400

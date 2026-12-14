@@ -4,6 +4,19 @@
 
 ---
 
+## [v2.5.6] - 2026-12-14
+
+### 使用者錄音音質升級
+- **前端錄音改為 24kHz 高清抗混疊收音**：
+  - 關閉通話級回音消除（`echoCancellation: false`），避免手機與電腦進入通話低音質模式並壓低收音音量（保留 `noiseSuppression` 與 `autoGainControl`）。
+  - 移除跳格降採樣，改用 `OfflineAudioContext` 進行抗混疊重採樣至 `24,000 Hz`（含逐句合併 `mergeAudioBlobs`），消除金屬混疊失真與悶感。
+- **後端相容處理與壓縮提升**：
+  - 新增 `_get_audio_duration_sec()`，改以 WAV 真實取樣率與總幀數計算音檔秒數與點數。
+  - `_evaluate_shadowing_adaptive()` 於送交 Azure Speech 評測前自動轉換暫存 `16kHz` 單聲道 WAV，完整保留 `24kHz` 高清錄音檔供回放。
+  - `prepare_gemini_audio_part()` 送交 Gemini 的音訊位元率由 `32k` 提升至 `64k`。
+
+---
+
 ## [v2.5.5] - 2026-12-14
 
 ### 音訊錄製體驗修正
