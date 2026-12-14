@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.7').strip() or 'v2.5.7'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.8').strip() or 'v2.5.8'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -191,13 +191,21 @@ def _close_user_session_log(session_log_id, reason='manual'):
         return
     try:
         db = get_db()
-        db.execute("""
-            UPDATE user_sessions
-            SET logout_at = datetime('now', 'localtime'),
-                last_seen_at = datetime('now', 'localtime'),
-                logout_reason = ?
-            WHERE id = ? AND (logout_at IS NULL OR logout_at = '')
-        """, (reason, session_log_id))
+        if reason == 'idle_timeout':
+            db.execute("""
+                UPDATE user_sessions
+                SET logout_at = last_seen_at,
+                    logout_reason = ?
+                WHERE id = ? AND (logout_at IS NULL OR logout_at = '')
+            """, (reason, session_log_id))
+        else:
+            db.execute("""
+                UPDATE user_sessions
+                SET logout_at = datetime('now', 'localtime'),
+                    last_seen_at = datetime('now', 'localtime'),
+                    logout_reason = ?
+                WHERE id = ? AND (logout_at IS NULL OR logout_at = '')
+            """, (reason, session_log_id))
         db.commit()
     except Exception:
         pass
@@ -1117,7 +1125,7 @@ def history():
 
     cur.execute("""
         SELECT * FROM (
-            SELECT s.id, 'interpreting' AS mode, s.topic_id, s.segment_id, s.mode_type, s.audio_path, s.translation_score AS score, s.ai_feedback, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.created_at,
+            SELECT s.id, 'interpreting' AS mode, s.topic_id, s.segment_id, s.mode_type, s.audio_path, s.translation_score AS score, s.ai_feedback, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, datetime(s.created_at, 'localtime') AS created_at,
                    IFNULL(t.title, s.topic_id) AS topic_title,
                    IFNULL(t.question_no, 0) AS question_no,
                    IFNULL(t.direction, 'ko-to-zh') AS direction,
@@ -1129,7 +1137,7 @@ def history():
             LEFT JOIN interpreting_segments seg ON s.segment_id = seg.id
             WHERE s.user_id = ? AND s.is_deleted = 0
             UNION ALL
-            SELECT s.id, 'shadowing' AS mode, s.topic_id, s.segment_id, 'shadowing' AS mode_type, s.audio_path, s.pronunciation_score AS score, word_details AS ai_feedback, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.created_at,
+            SELECT s.id, 'shadowing' AS mode, s.topic_id, s.segment_id, 'shadowing' AS mode_type, s.audio_path, s.pronunciation_score AS score, word_details AS ai_feedback, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, datetime(s.created_at, 'localtime') AS created_at,
                    IFNULL(t.title, s.topic_id) AS topic_title,
                    IFNULL(t.question_no, 0) AS question_no,
                    'shadowing' AS direction,
@@ -3817,14 +3825,20 @@ def admin_dashboard():
     if logs_unlocked:
         cur.execute("""
             SELECT * FROM (
-                SELECT s.id, '口譯' AS mode_label, 'interpreting' AS mode, s.user_id, u.username, s.topic_id, s.mode_type, s.audio_path, s.translation_score AS score, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.is_deleted, s.deleted_by, s.deleted_at, s.purge_at, s.created_at,
+                SELECT s.id, '口譯' AS mode_label, 'interpreting' AS mode, s.user_id, u.username, s.topic_id, s.mode_type, s.audio_path, s.translation_score AS score, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.is_deleted, s.deleted_by,
+                       CASE WHEN s.deleted_at IS NOT NULL AND s.deleted_at != '' THEN datetime(s.deleted_at, 'localtime') ELSE s.deleted_at END AS deleted_at,
+                       CASE WHEN s.purge_at IS NOT NULL AND s.purge_at != '' THEN datetime(s.purge_at, 'localtime') ELSE s.purge_at END AS purge_at,
+                       datetime(s.created_at, 'localtime') AS created_at,
                        IFNULL(t.title, s.topic_id) AS topic_title,
                        IFNULL(t.direction, 'ko-to-zh') AS direction
                 FROM interpreting_submissions s
                 JOIN users u ON s.user_id = u.id
                 LEFT JOIN interpreting_topics t ON s.topic_id = t.topic_id
                 UNION ALL
-                SELECT s.id, '跟讀' AS mode_label, 'shadowing' AS mode, s.user_id, u.username, s.topic_id, 'shadowing' AS mode_type, s.audio_path, s.pronunciation_score AS score, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.is_deleted, s.deleted_by, s.deleted_at, s.purge_at, s.created_at,
+                SELECT s.id, '跟讀' AS mode_label, 'shadowing' AS mode, s.user_id, u.username, s.topic_id, 'shadowing' AS mode_type, s.audio_path, s.pronunciation_score AS score, IFNULL(s.credits_cost, 0) AS credits_cost, s.is_dry_run, s.is_deleted, s.deleted_by,
+                       CASE WHEN s.deleted_at IS NOT NULL AND s.deleted_at != '' THEN datetime(s.deleted_at, 'localtime') ELSE s.deleted_at END AS deleted_at,
+                       CASE WHEN s.purge_at IS NOT NULL AND s.purge_at != '' THEN datetime(s.purge_at, 'localtime') ELSE s.purge_at END AS purge_at,
+                       datetime(s.created_at, 'localtime') AS created_at,
                        IFNULL(t.title, s.topic_id) AS topic_title,
                        'shadowing' AS direction
                 FROM shadowing_submissions s
@@ -3832,7 +3846,7 @@ def admin_dashboard():
                 LEFT JOIN shadowing_topics t ON s.topic_id = t.topic_id
             )
             ORDER BY created_at DESC
-            LIMIT 150
+            LIMIT 300
         """)
         all_submissions = cur.fetchall()
 
@@ -3843,7 +3857,7 @@ def admin_dashboard():
             FROM user_sessions us
             JOIN users u ON us.user_id = u.id
             ORDER BY us.login_at DESC, us.id DESC
-            LIMIT 200
+            LIMIT 500
         """)
         all_sessions = []
         for sr in cur.fetchall():
@@ -3855,7 +3869,10 @@ def admin_dashboard():
         cur.execute("""
             SELECT r.id, r.user_id, u.username, r.total_count, r.interp_count, r.shadow_count,
                    r.sufficiency_label, r.report_json, IFNULL(r.credits_cost, 0) AS credits_cost,
-                   r.is_dry_run, IFNULL(r.is_deleted, 0) AS is_deleted, r.deleted_by, r.deleted_at, r.purge_at, r.created_at
+                   r.is_dry_run, IFNULL(r.is_deleted, 0) AS is_deleted, r.deleted_by,
+                   CASE WHEN r.deleted_at IS NOT NULL AND r.deleted_at != '' THEN datetime(r.deleted_at, 'localtime') ELSE r.deleted_at END AS deleted_at,
+                   CASE WHEN r.purge_at IS NOT NULL AND r.purge_at != '' THEN datetime(r.purge_at, 'localtime') ELSE r.purge_at END AS purge_at,
+                   r.created_at
             FROM learning_analysis_reports r
             JOIN users u ON r.user_id = u.id
             ORDER BY r.created_at DESC, r.id DESC
@@ -3935,18 +3952,36 @@ def admin_dashboard():
         for an in all_analyses:
             analyses_by_uid.setdefault(an['user_id'], []).append(an)
 
+        cur.execute("""
+            SELECT user_id,
+                   COUNT(*) AS cnt,
+                   SUM(
+                       CASE
+                           WHEN CAST((julianday(CASE WHEN logout_at IS NOT NULL AND logout_at != '' THEN logout_at ELSE last_seen_at END) - julianday(login_at)) * 86400 AS INTEGER) > 0
+                           THEN CAST((julianday(CASE WHEN logout_at IS NOT NULL AND logout_at != '' THEN logout_at ELSE last_seen_at END) - julianday(login_at)) * 86400 AS INTEGER)
+                           ELSE 0
+                       END
+                   ) AS total_sec
+            FROM user_sessions
+            GROUP BY user_id
+        """)
+        session_totals_by_uid = {
+            r['user_id']: (int(r['cnt'] or 0), int(r['total_sec'] or 0))
+            for r in cur.fetchall()
+        }
+
         for u in users:
             uid = u['id']
             u_sess = sessions_by_uid.get(uid, [])
             u_subs = subs_by_uid.get(uid, [])
             u_anas = analyses_by_uid.get(uid, [])
-            total_sec = sum(max(0, int(s.get('duration_sec') or 0)) for s in u_sess)
+            sess_cnt, total_sec = session_totals_by_uid.get(uid, (len(u_sess), sum(max(0, int(s.get('duration_sec') or 0)) for s in u_sess)))
             user_log_profiles.append({
                 'user_id': uid,
                 'username': u['username'],
                 'role': u['role'],
                 'total_credits': u['total_credits_consumed'] or 0,
-                'session_count': len(u_sess),
+                'session_count': sess_cnt,
                 'total_usage_label': _fmt_duration(total_sec),
                 'last_login_at': u_sess[0]['login_at'] if u_sess else '尚無登入紀錄',
                 'submission_count': len(u_subs),
