@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.8').strip() or 'v2.5.8'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.9').strip() or 'v2.5.9'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -3464,7 +3464,7 @@ def submit_shadowing():
     
     topic_id = request.form.get('topic_id') or request.form.get('group_id')
     segment_id = request.form.get('segment_id')
-    analysis_mode = request.form.get('analysis_mode', 'simple')
+    analysis_mode = request.form.get('analysis_mode', 'detailed')
     audio_path = request.form.get('audio_path', '')
     audio_file = request.files.get('audio')
     
