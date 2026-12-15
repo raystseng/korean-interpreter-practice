@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.13').strip() or 'v2.5.13'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.14').strip() or 'v2.5.14'
 _RATE_LIMIT_BUCKETS = {}
 
 
