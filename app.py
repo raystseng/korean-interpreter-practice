@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.10').strip() or 'v2.5.10'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.11').strip() or 'v2.5.11'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -777,6 +777,8 @@ def public_preload_audio_manifest():
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
+    if request.method == 'GET' and current_user.is_authenticated:
+        return redirect(url_for('admin_dashboard') if getattr(current_user, 'role', '') == 'admin' else url_for('index'))
     if request.method == 'POST':
         rl_key = f"login:{_get_client_ip()}"
         if _is_rate_limited(rl_key, max_hits=10, window_sec=300):
@@ -840,7 +842,10 @@ def login():
             return redirect(url_for('index'))
         _record_rate_limit_hit(rl_key, window_sec=300)
         flash('帳號或密碼錯誤，請確認後重新輸入')
-    return render_template('login.html')
+    resp = app.make_response(render_template('login.html'))
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    resp.headers['Pragma'] = 'no-cache'
+    return resp
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
