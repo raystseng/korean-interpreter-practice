@@ -4,6 +4,17 @@
 
 ---
 
+## [v2.6.0] - 2026-12-26
+
+### 新增桌面版「韓譯札記」帳密登入與共用額度代理 API
+- 新增 4 條 `/api/desktop/*` 輕量代理端點（不影響既有網頁路由與行為）：
+  - `POST /api/desktop/login`：驗證既有線上版帳密（含失敗次數限制與跨日額度歸零），簽發 30 天有效憑證（改密碼自動失效）。
+  - `GET /api/desktop/me`：驗證 `X-Desktop-Token` 並回傳最新額度資訊。
+  - `POST /api/desktop/proxy_interpreting`：代為呼叫 Gemini 口譯講評並依用量扣除共用額度。
+  - `POST /api/desktop/proxy_shadowing`：代為呼叫 Azure Speech 韓語發音評測並依秒數扣除共用額度。
+
+---
+
 ## [v2.5.14] - 2026-12-15
 
 ### 逐句播放改用原生 HTML5 `<audio>` 同步播放

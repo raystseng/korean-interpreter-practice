@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.5.14').strip() or 'v2.5.14'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.6.0').strip() or 'v2.6.0'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -7232,6 +7232,250 @@ def init_db():
         for k, v in default_settings.items():
             cur.execute('INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, ?)', (k, v))
         db.commit()
+
+
+# ==================== 桌面版（韓譯札記）帳密登入與共用額度代理 API ====================
+
+def _desktop_token_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+    return URLSafeTimedSerializer(app.secret_key, salt="hanyeok-desktop-v1")
+
+
+def _issue_desktop_token(user_row):
+    import hashlib
+    pwd_hash = (user_row['password_hash'] or '') if 'password_hash' in user_row.keys() else ''
+    pwd_sig = hashlib.sha256(pwd_hash.encode('utf-8')).hexdigest()[:16]
+    return _desktop_token_serializer().dumps({'uid': int(user_row['id']), 'ps': pwd_sig})
+
+
+def _format_desktop_user(user_row):
+    keys = user_row.keys()
+    credit_limit = int(user_row['credit_limit']) if 'credit_limit' in keys and user_row['credit_limit'] is not None else 3000
+    credits_used = int(user_row['credits_used_today']) if 'credits_used_today' in keys and user_row['credits_used_today'] is not None else 0
+    remaining = -1 if credit_limit < 0 else (credit_limit - credits_used)
+    return {
+        'id': int(user_row['id']),
+        'username': user_row['username'],
+        'role': user_row['role'],
+        'credit_limit': credit_limit,
+        'credits_used_today': credits_used,
+        'remaining_credits': remaining,
+    }
+
+
+def _authenticate_desktop_token():
+    import hashlib
+    from itsdangerous import BadSignature, SignatureExpired
+    token = (request.headers.get('X-Desktop-Token') or '').strip()
+    if not token:
+        return None, (jsonify({'status': 'error', 'error': '缺少登入憑證（X-Desktop-Token）'}), 401)
+    try:
+        payload = _desktop_token_serializer().loads(token, max_age=30 * 86400)
+    except SignatureExpired:
+        return None, (jsonify({'status': 'error', 'error': '登入憑證已過期，請重新登入'}), 401)
+    except BadSignature:
+        return None, (jsonify({'status': 'error', 'error': '無效的登入憑證'}), 401)
+    uid = payload.get('uid')
+    ps = payload.get('ps')
+    db = get_db()
+    u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    if not u:
+        return None, (jsonify({'status': 'error', 'error': '找不到對應帳號'}), 401)
+    pwd_hash = (u['password_hash'] or '')
+    expected_ps = hashlib.sha256(pwd_hash.encode('utf-8')).hexdigest()[:16]
+    if ps != expected_ps:
+        return None, (jsonify({'status': 'error', 'error': '密碼已變更，請重新登入'}), 401)
+    today = datetime.date.today().isoformat()
+    if (u['last_reset_date'] or '') != today:
+        db.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0, last_reset_date = ? WHERE id = ?", (today, uid))
+        db.commit()
+        u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    return _format_desktop_user(u), None
+
+
+def _deduct_desktop_credits(uid, credits_cost):
+    db = get_db()
+    cost = max(0, int(round(credits_cost or 0)))
+    db.execute("UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ? WHERE id = ?", (cost, uid))
+    db.commit()
+    u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    return _format_desktop_user(u)
+
+
+@app.route('/api/desktop/login', methods=['POST'])
+def api_desktop_login():
+    client_ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+    rl_key = f"desktop_login:{client_ip}"
+    if _is_rate_limited(rl_key, max_hits=10, window_sec=300):
+        return jsonify({'status': 'error', 'error': '嘗試登入失敗次數過多，請稍候 5 分鐘後再試'}), 429
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip()
+    password = (data.get('password') or '').strip()
+    if not username or not password:
+        return jsonify({'status': 'error', 'error': '請輸入帳號與密碼'}), 400
+    db = get_db()
+    u = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    if not u or not check_password_hash(u['password_hash'], password):
+        _record_rate_limit_hit(rl_key, window_sec=300)
+        return jsonify({'status': 'error', 'error': '帳號或密碼錯誤'}), 401
+    _clear_rate_limit(rl_key)
+    today = datetime.date.today().isoformat()
+    if (u['last_reset_date'] or '') != today:
+        db.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0, last_reset_date = ? WHERE id = ?", (today, u['id']))
+        db.commit()
+        u = db.execute("SELECT * FROM users WHERE id = ?", (u['id'],)).fetchone()
+    token = _issue_desktop_token(u)
+    return jsonify({'status': 'ok', 'token': token, 'user': _format_desktop_user(u)})
+
+
+@app.route('/api/desktop/me', methods=['GET'])
+def api_desktop_me():
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    return jsonify({'status': 'ok', 'user': user_info})
+
+
+@app.route('/api/desktop/proxy_interpreting', methods=['POST'])
+def api_desktop_proxy_interpreting():
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    if user_info['credit_limit'] >= 0 and user_info['remaining_credits'] <= 0:
+        return jsonify({'status': 'error', 'error': '今日共用額度已用完，請明日再試或改用自備 API 金鑰'}), 402
+    audio_file = request.files.get('audio')
+    if not audio_file:
+        return jsonify({'status': 'error', 'error': '未收到錄音檔'}), 400
+    direction = (request.form.get('direction') or 'ko-to-zh').strip()
+    source_text = (request.form.get('source_text') or '').strip()
+    target_text = (request.form.get('target_text') or '').strip()
+    settings = get_system_settings()
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    if not gemini_key:
+        return jsonify({'status': 'error', 'error': '線上版尚未設定 Gemini API Key'}), 503
+    fd, tmp_wav = tempfile.mkstemp(suffix='.wav')
+    os.close(fd)
+    try:
+        audio_file.save(tmp_wav)
+        mime_type, b64_audio = prepare_gemini_audio_part(tmp_wav)
+        prompt = (
+            f"你是專業韓中口譯評審老師。口譯方向：{direction}。\n"
+            f"請先忠實聽寫學生錄音內容，再與原文與參考譯文比較，給出評分與具體改善建議。\n"
+            f"原文：\n{source_text}\n\n參考譯文：\n{target_text}\n\n"
+            f"請以純 JSON 回覆："
+            f'{{"transcript": "聽寫文字", "score": 85, "overall_comment": "總評", '
+            f'"strengths": ["優點1"], "improvements": ["待改進1"], "suggested_translation": "示範口譯"}}'
+        )
+        payload = {
+            'contents': [{'parts': [{'inline_data': {'mime_type': mime_type, 'data': b64_audio}}, {'text': prompt}]}],
+            'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 4096, 'responseMimeType': 'application/json'},
+        }
+        resp_json = call_gemini_generate_content(gemini_key, payload, timeout=75, preferred_model=settings.get('gemini_model') or 'gemini-3.8-flash')
+        ai_res = extract_gemini_json(resp_json)
+        usage = resp_json.get('usageMetadata') or {}
+        in_tok = int(usage.get('promptTokenCount') or 0)
+        out_tok = int(usage.get('candidatesTokenCount') or 0)
+        in_rate = float(settings.get('gemini_input_rate_per_1k') or 75)
+        out_rate = float(settings.get('gemini_output_rate_per_1k') or 375)
+        credits_cost = max(1, int(round((in_tok / 1000.0) * in_rate + (out_tok / 1000.0) * out_rate)))
+        updated_user = _deduct_desktop_credits(user_info['id'], credits_cost)
+        score = float(ai_res.get('score') or 0)
+        return jsonify({
+            'status': 'success',
+            'score': score,
+            'translation_score': score,
+            'feedback': ai_res,
+            'credits_cost': credits_cost,
+            'remaining_credits': updated_user['remaining_credits'],
+            'credits_used_today': updated_user['credits_used_today'],
+            'credit_limit': updated_user['credit_limit'],
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': f'雲端 AI 口譯評分失敗：{e}'}), 500
+    finally:
+        if os.path.exists(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+
+
+@app.route('/api/desktop/proxy_shadowing', methods=['POST'])
+def api_desktop_proxy_shadowing():
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    if user_info['credit_limit'] >= 0 and user_info['remaining_credits'] <= 0:
+        return jsonify({'status': 'error', 'error': '今日共用額度已用完，請明日再試或改用自備 API 金鑰'}), 402
+    audio_file = request.files.get('audio')
+    if not audio_file:
+        return jsonify({'status': 'error', 'error': '未收到錄音檔'}), 400
+    reference_text = (request.form.get('reference_text') or '').strip()
+    settings = get_system_settings()
+    ms_key = (settings.get('ms_speech_key') or '').strip()
+    ms_region = (settings.get('ms_speech_region') or 'koreacentral').strip() or 'koreacentral'
+    if not ms_key:
+        return jsonify({'status': 'error', 'error': '線上版尚未設定 Azure Speech Key'}), 503
+    fd, tmp_wav = tempfile.mkstemp(suffix='.wav')
+    os.close(fd)
+    fd16, tmp_16k = tempfile.mkstemp(suffix='.wav')
+    os.close(fd16)
+    try:
+        audio_file.save(tmp_wav)
+        ffmpeg_bin = _get_ffmpeg_bin()
+        if ffmpeg_bin:
+            subprocess.run([ffmpeg_bin, '-y', '-i', tmp_wav, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', tmp_16k], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            eval_path = tmp_16k if os.path.getsize(tmp_16k) > 100 else tmp_wav
+        else:
+            eval_path = tmp_wav
+        with open(eval_path, 'rb') as wf:
+            wav_bytes = wf.read()
+        dur_sec = max(1.0, len(wav_bytes) / 32000.0)
+        pron_cfg = {
+            'ReferenceText': reference_text,
+            'GradingSystem': 'HundredMark',
+            'Granularity': 'Phoneme',
+            'Dimension': 'Comprehensive',
+            'EnableMiscue': True,
+            'EnableProsodyAssessment': True,
+        }
+        pron_hdr = base64.b64encode(json.dumps(pron_cfg, ensure_ascii=False).encode('utf-8')).decode('ascii')
+        url = f"https://{ms_region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=ko-KR&format=detailed"
+        req = urllib.request.Request(
+            url,
+            data=wav_bytes,
+            headers={
+                'Ocp-Apim-Subscription-Key': ms_key,
+                'Content-Type': 'audio/wav; codecs=audio/pcm; samplerate=16000',
+                'Accept': 'application/json',
+                'Pronunciation-Assessment': pron_hdr,
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(req, context=SSL_CONTEXT, timeout=90) as resp:
+            resp_json = json.loads(resp.read().decode('utf-8'))
+        parsed = parse_azure_speech_assessment(resp_json)
+        ms_rate = float(settings.get('ms_rate_per_sec') or 36.11)
+        credits_cost = max(1, int(round(dur_sec * ms_rate)))
+        updated_user = _deduct_desktop_credits(user_info['id'], credits_cost)
+        return jsonify({
+            'status': 'success',
+            'result': parsed,
+            'credits_cost': credits_cost,
+            'remaining_credits': updated_user['remaining_credits'],
+            'credits_used_today': updated_user['credits_used_today'],
+            'credit_limit': updated_user['credit_limit'],
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': f'雲端發音評測失敗：{e}'}), 500
+    finally:
+        for p in (tmp_wav, tmp_16k):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
 
 if __name__ == '__main__':
     init_db()
