@@ -6,77 +6,61 @@
 
 ## [v3.1.0] - 2026-12-27
 
-### 公開評分標準、韓語跟讀 AI 韻律語調評估與口譯提示詞優化
-- **公開評分標準於使用說明 (`/guide`)**：新增 `#scoring-rubric` 區塊與頁首導覽連結，完整公開逐步口譯（中翻韓／韓翻中 50/30/20）與影子跟讀（Azure 準確度／流暢度／完整度＋AI 韓語韻律語調 40/30/30）之評分依據。
-- **韓語影子跟讀補齊真實韻律語調評分**：因 Azure `EnableProsodyAssessment` 僅支援 `en-US`，`_run_shadowing_gemini_coach_core()` 新增支援傳入錄音音檔，改由 Gemini 依固定量表（語調起伏 40／停頓節奏 30／情緒自信 30）直接聽測給出 `prosody_score`（0–100）並回寫紀錄與 HTML 匯出報告（同步補上 `完整度` 與 `韻律語調` 顯示）；強化韓語音變規則歸納與純韓文 `[...]` 標音規範，覆蓋網頁版與桌面代理。
-- **優化逐步口譯兩階段提示詞與型別防呆**：移除特定題目範例避免過度擬合，要求保留口吃與重複音節、逐句核對至最後一句、忽略中文同音錯別字、中翻韓禁用「拼寫錯誤」改以「疑似發音偏差」提醒、未出現否定詞幹切勿腦補否定語意，並以正式口譯用語為主；新增 `_normalize_feedback_text()` 防止模型回傳陣列／物件導致前端異常。
+### 公開評分標準、韓語跟讀韻律評分與講評優化
+- 使用說明新增「評分標準」區塊，清楚列出逐步口譯與影子跟讀的配分依據。
+- 韓語影子跟讀現在會直接聽你的錄音，補上真實的韻律語調分數與講評；匯出報告也一併顯示完整度與韻律語調。
+- 調整逐步口譯的 AI 講評規則：忽略中文同音錯字、中翻韓改以發音提醒取代「拼寫錯誤」，並修正講評文字偶爾格式跑掉的問題。
 
 ---
 
 ## [v3.0.2] - 2026-12-27
 
-### 修復線上網頁版題庫可見度（`visibility`／`access_group`）權限隔離
-- **補齊 `User.access_group` 與共用可見度輔助函式**：`User` 與 `load_user()` 正式載入 `access_group`，新增 `_allowed_visibilities_for_current_user()`、`_is_topic_visible_to_current_user()` 與 `_visibility_sql_clause()`，統一三級權限（未登入／`external` → 僅 `public`、`class` → `public` + `class`、`admin` → 全部）。
-- **全面套用至網頁版與預載端點**：於大廳 `/`（含 `exam_stats` 進度統計）、`/api/interpreting/<topic_id>`、`/api/interpreting/segment/<segment_id>`、`/api/shadowing/<topic_id>`、`/api/shadowing/segment/<segment_id>`、`/api/navigate/<mode>/<topic_id>`、`/api/topic_note`、`/api/submit_interpreting`、`/api/submit_shadowing` 與 `/api/public/preload_audio_manifest` 全面補上可見度過濾，未授權存取一律回傳 `403` 或排除於清單外。
-- **補齊回歸測試**：於 `tests/test_ui_and_quota_fixes.py` 新增 `external` / `class` / `admin` 三種身分的網頁端隔離測試。
+### 修復題庫權限隔離與附上桌面版下載
+- 修復網頁版題庫與音檔的權限檢查漏洞，確保未登入與不同群組的帳號只會看到自己有權限的題目與統計數據。
+- 補上桌面版「韓譯札記」v1.1.0 下載連結：
+  - macOS (Apple Silicon)：https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-arm64.dmg
+  - macOS (Intel)：https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-x64.dmg
+  - Windows (x64)：https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-win-x64.exe
 
 ---
 
 ## [v3.0.1] - 2026-12-27
 
-### 後台跨日用量即時刷新、品牌更名與全站視覺／無障礙打磨
-- **後台跨日用量即時刷新**：新增 `refresh_all_stale_user_quotas()` 並於 `admin_dashboard()` 呼叫，解決未於當日登入之帳號在後台仍顯示昨日 `credits_used_today` 的問題；手動重設額度（`reset_today`）同步更新 `last_reset_date`。
-- **全站品牌與文案統一**：統一更名為「韓譯札記」，並將「口譯備考進度總覽」全面改為「口譯練習進度總覽」。
-- **介面修復與按鍵微動效**：修復跨頁 `.form-select` 雙箭頭與文字折行、大廳 `#nav-back-btn` 誤顯與幽靈間距；依 Emil Kowalski 原則打磨全站按鍵懸停與按壓回饋（排除分段頁籤與按鈕群組 hover 上浮、補齊觸控按壓與 `prefers-reduced-motion`）。
-- **使用教學、隱私權聲明與桌面版入口**：審查更新 `/guide` 與 `/privacy` 對齊 `v3.0.x` 雙端架構（無狀態代理與 30 天封存說明），並於教學頁及大廳補齊桌面版下載連結與雙端差異比較。
-- **無障礙與視覺稽核修復**：依 `impeccable detect` 修正 `.credits-pill` 行高、`.btn-outline-danger`／`.btn-outline-teal` 對比度、`.hero-banner .btn-amber:hover` 權重，並修正後台與說明頁之標題階層、最小字級與表格內距（審查評分提升至 38/40）。
+### 品牌更名、後台用量修正與介面調整
+- 全站名稱統一為「韓譯札記」，進度標題調整為「口譯練習進度總覽」。
+- 修復後台在部分帳號尚未於當日登入時，仍顯示前一天用量的問題。
+- 調整多處按鈕、選單與深淺主題對比度，操作手感更一致。
+- 更新使用說明、隱私權聲明與桌面版下載入口。
 
 ---
 
 ## [v3.0.0] - 2026-12-27
 
-### 大版本升級：雙端整合架構、三級題庫權限、`.zip` 教材包互通與全站暖紙風格統一
-- **補齊 12 條 `/api/desktop/*` 桌面版「韓譯札記」整合契約與對外防護**：
-  - 新增 `GET /api/desktop/version`（版本相容與公告）、`POST /api/desktop/proxy_shadowing_coach`、`POST /api/desktop/proxy_learning_analysis`、`GET /api/desktop/catalog`、`GET /api/desktop/topic/<mode>/<topic_id>`、`GET /api/desktop/media/topic/<mode>/<topic_id>/<filename>`、`GET /api/desktop/my_submissions`、`GET /api/desktop/media/submission/<mode>/<sub_id>`。
-  - 升級 `POST /api/desktop/proxy_interpreting` 與 `POST /api/desktop/proxy_shadowing`：統一改用兩階段隔離口譯評分引擎（`_grade_interpreting_two_stage`）與動態切分發音評測（`_evaluate_shadowing_adaptive`，支援 `analysis_mode=detailed` 深度講評），並保留舊版相容欄位。
-  - 統一施加對外防濫用護欄：上傳音檔上限 15 MB（`413`）、時長與過短檢查（`400`）、學習分析主體上限 64 KB（`413`）、單帳號每分鐘 12 次速率限制（`429`）與額度歸零攔截（`402`）。
-  - `POST /api/desktop/proxy_learning_analysis` 嚴格維持無狀態邊界：僅寫入 `api_usage_logs` 與扣減共用額度，絕不寫入線上 `learning_analysis_reports` 或任何成績表。
-- **題庫三級權限分級與個人錄音隔離**：
-  - 資料表新增並冪等遷移 `users.access_group`、`activation_codes.access_group`（`class` / `external`）與 `interpreting_topics.visibility`、`shadowing_topics.visibility`（`public` / `class` / `admin`），既有資料一律預設並回填為 `'class'` 防考題外流。
-  - 對外題庫目錄與明細均含 `version_hash` 供桌面端增量比對更新，嚴格排除 `author_name`，音檔下載全面驗權並阻擋路徑穿越；`my_submissions` 與個人錄音下載嚴格隔離僅限本人且未刪除紀錄。
-- **管理後台升級與 `.zip` 教材分享包互通**：
-  - `/admin/import_topic_bundle` 同時支援 `sync_bundle.json` 與桌面版 `.zip` 教材分享包（防 ZipSlip／單檔 50 MB 與總檔數 500 上限／禁寫 `submissions/`／既有題保留原 `visibility`），並補齊後台可見度、帳號群組與桌面版本設定表單。
-- **全站視覺系統統一對齊 Warm Paper & Studio Ink（零更動交互邏輯）**：
-  - 全站前後台與公開頁面升級為 Warm Paper（淺色紙墨）與 Warm Obsidian（深色黑曜石）設計系統、56px 毛玻璃頂列、品牌圖示 `app-icon.svg` 與暖紙化管理後台側邊欄，完整保留大廳、口譯／跟讀訓練艙互動流程與行動端 RWD。
-- **配套桌面版「韓譯札記」v1.1.0 下載節點**：
-  - Apple Silicon Mac (`arm64`)：`https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-arm64.dmg`
-  - Intel Mac (`x64`)：`https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-x64.dmg`
-  - Windows (`x64`)：`https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-win-x64.exe`
-  - Releases 總覽：`https://github.com/raystseng/hanyeok-studio-releases/releases/tag/v1.1.0`
-- **文件與測試**：
-  - 新增自動化整合測試 `tests/test_desktop_integration.py`、API 契約規格書 `docs/specs/desktop-integration-api.md` 與架構決策記錄 `docs/adr/0001-cloud-desktop-boundary.md`，並修正 `README.md` 閒置登出時間說明（10 分鐘 → 30 分鐘）。
+### 韓譯札記雙端整合、題庫分級與視覺改版
+- 支援與桌面版「韓譯札記」帳號共用與點數互通，並開放教材分享包匯入。
+- 新增帳號群組與題庫三級權限（公開／班級／管理員），保護考題與個人錄音不外流。
+- 全站換新為淺色紙墨與深色黑曜石雙主題介面，保留原本的練習與操作流程。
+- 新增安全限制與用量護欄，防止異常大量請求。
+- 配套桌面版「韓譯札記」v1.1.0 下載連結：
+  - macOS (Apple Silicon)：https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-arm64.dmg
+  - macOS (Intel)：https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-x64.dmg
+  - Windows (x64)：https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-win-x64.exe
 
 ---
 
 ## [v2.6.1] - 2026-12-27
 
-### 桌面版代理帳務追蹤與跨日透支規則統一
-- **補齊桌面版代理 API 用量與成本紀錄**：
-  - `POST /api/desktop/proxy_interpreting`（`action_type: desktop_interpreting`）與 `POST /api/desktop/proxy_shadowing`（`action_type: desktop_shadowing`）現在會同步寫入 `api_usage_logs`，並累加使用者的 `tokens_used_today`／`ms_duration_used_today` 與扣除系統預估美元餘額，讓管理員後台能統一追蹤真實 API 成本。
-  - 桌面版代理呼叫若遇上游 API 回傳 `402 / 403 / 429` 錯誤，同步寫入後台 API 異常警示。
-- **統一跨日額度透支歸零邏輯**：
-  - `/api/desktop/login` 與 `/api/desktop/me` 改為共用 `check_and_refresh_user_quota()`，與網頁版一致將前日超額透支結轉至隔日（無上限帳號則直接歸零）。
+### 桌面版用量統計與跨日額度統一
+- 桌面版評測現在會同步計入後台用量統計與異常提醒。
+- 統一桌面版與網頁版的跨日額度結算方式。
 
 ---
 
 ## [v2.6.0] - 2026-12-26
 
-### 新增桌面版「韓譯札記」帳密登入與共用額度代理 API
-- 新增 4 條 `/api/desktop/*` 輕量代理端點（不影響既有網頁路由與行為）：
-  - `POST /api/desktop/login`：驗證既有線上版帳密（含失敗次數限制與跨日額度歸零），簽發 30 天有效憑證（改密碼自動失效）。
-  - `GET /api/desktop/me`：驗證 `X-Desktop-Token` 並回傳最新額度資訊。
-  - `POST /api/desktop/proxy_interpreting`：代為呼叫 Gemini 口譯講評並依用量扣除共用額度。
-  - `POST /api/desktop/proxy_shadowing`：代為呼叫 Azure Speech 韓語發音評測並依秒數扣除共用額度。
+### 新增桌面版登入與額度共用
+- 支援桌面版「韓譯札記」使用線上版帳號登入，與網頁版共用每日點數額度。
+- 改密碼後舊的登入憑證會自動失效。
 
 ---
 
