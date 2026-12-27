@@ -4,6 +4,17 @@
 
 ---
 
+## [v2.6.1] - 2026-12-27
+
+### 桌面版代理帳務追蹤與跨日透支規則統一
+- **補齊桌面版代理 API 用量與成本紀錄**：
+  - `POST /api/desktop/proxy_interpreting`（`action_type: desktop_interpreting`）與 `POST /api/desktop/proxy_shadowing`（`action_type: desktop_shadowing`）現在會同步寫入 `api_usage_logs`，並累加使用者的 `tokens_used_today`／`ms_duration_used_today` 與扣除系統預估美元餘額，讓管理員後台能統一追蹤真實 API 成本。
+  - 桌面版代理呼叫若遇上游 API 回傳 `402 / 403 / 429` 錯誤，同步寫入後台 API 異常警示。
+- **統一跨日額度透支歸零邏輯**：
+  - `/api/desktop/login` 與 `/api/desktop/me` 改為共用 `check_and_refresh_user_quota()`，與網頁版一致將前日超額透支結轉至隔日（無上限帳號則直接歸零）。
+
+---
+
 ## [v2.6.0] - 2026-12-26
 
 ### 新增桌面版「韓譯札記」帳密登入與共用額度代理 API

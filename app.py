@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.6.0').strip() or 'v2.6.0'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.6.1').strip() or 'v2.6.1'
 _RATE_LIMIT_BUCKETS = {}
 
 
@@ -7285,18 +7285,41 @@ def _authenticate_desktop_token():
     expected_ps = hashlib.sha256(pwd_hash.encode('utf-8')).hexdigest()[:16]
     if ps != expected_ps:
         return None, (jsonify({'status': 'error', 'error': '密碼已變更，請重新登入'}), 401)
-    today = datetime.date.today().isoformat()
-    if (u['last_reset_date'] or '') != today:
-        db.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0, last_reset_date = ? WHERE id = ?", (today, uid))
-        db.commit()
-        u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    check_and_refresh_user_quota(uid)
+    u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     return _format_desktop_user(u), None
 
 
-def _deduct_desktop_credits(uid, credits_cost):
+def _deduct_desktop_credits(uid, credits_cost, service_name=None, action_type=None, cost_units=0):
     db = get_db()
     cost = max(0, int(round(credits_cost or 0)))
-    db.execute("UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ? WHERE id = ?", (cost, uid))
+    units = max(0, int(round(cost_units or 0)))
+    if service_name == 'gemini':
+        db.execute(
+            "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ?, tokens_used_today = COALESCE(tokens_used_today, 0) + ? WHERE id = ?",
+            (cost, units, uid),
+        )
+    elif service_name == 'microsoft_speech':
+        db.execute(
+            "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ?, ms_duration_used_today = COALESCE(ms_duration_used_today, 0) + ? WHERE id = ?",
+            (cost, units, uid),
+        )
+    else:
+        db.execute(
+            "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ? WHERE id = ?",
+            (cost, uid),
+        )
+    if service_name in ('gemini', 'microsoft_speech'):
+        if cost > 0:
+            deduct_system_balance(service_name, cost)
+        db.execute(
+            """
+            INSERT INTO api_usage_logs (user_id, service_name, action_type, cost_units, credits_cost, status, is_dry_run)
+            VALUES (?, ?, ?, ?, ?, 'success', 0)
+            """,
+            (uid, service_name, action_type or f"desktop_{service_name}", units, cost),
+        )
+        set_api_error_flag(service_name, '')
     db.commit()
     u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     return _format_desktop_user(u)
@@ -7319,11 +7342,8 @@ def api_desktop_login():
         _record_rate_limit_hit(rl_key, window_sec=300)
         return jsonify({'status': 'error', 'error': '帳號或密碼錯誤'}), 401
     _clear_rate_limit(rl_key)
-    today = datetime.date.today().isoformat()
-    if (u['last_reset_date'] or '') != today:
-        db.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0, last_reset_date = ? WHERE id = ?", (today, u['id']))
-        db.commit()
-        u = db.execute("SELECT * FROM users WHERE id = ?", (u['id'],)).fetchone()
+    check_and_refresh_user_quota(u['id'])
+    u = db.execute("SELECT * FROM users WHERE id = ?", (u['id'],)).fetchone()
     token = _issue_desktop_token(u)
     return jsonify({'status': 'ok', 'token': token, 'user': _format_desktop_user(u)})
 
@@ -7375,10 +7395,17 @@ def api_desktop_proxy_interpreting():
         usage = resp_json.get('usageMetadata') or {}
         in_tok = int(usage.get('promptTokenCount') or 0)
         out_tok = int(usage.get('candidatesTokenCount') or 0)
+        total_tok = in_tok + out_tok
         in_rate = float(settings.get('gemini_input_rate_per_1k') or 75)
         out_rate = float(settings.get('gemini_output_rate_per_1k') or 375)
         credits_cost = max(1, int(round((in_tok / 1000.0) * in_rate + (out_tok / 1000.0) * out_rate)))
-        updated_user = _deduct_desktop_credits(user_info['id'], credits_cost)
+        updated_user = _deduct_desktop_credits(
+            user_info['id'],
+            credits_cost,
+            service_name='gemini',
+            action_type='desktop_interpreting',
+            cost_units=total_tok,
+        )
         score = float(ai_res.get('score') or 0)
         return jsonify({
             'status': 'success',
@@ -7390,6 +7417,12 @@ def api_desktop_proxy_interpreting():
             'credits_used_today': updated_user['credits_used_today'],
             'credit_limit': updated_user['credit_limit'],
         })
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        if e.code in (402, 403, 429):
+            set_api_error_flag('gemini', f"HTTP {e.code}: {err_body[:160]}")
+            get_db().commit()
+        return jsonify({'status': 'error', 'error': f'雲端 AI 口譯評分失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
     except Exception as e:
         return jsonify({'status': 'error', 'error': f'雲端 AI 口譯評分失敗：{e}'}), 500
     finally:
@@ -7457,7 +7490,14 @@ def api_desktop_proxy_shadowing():
         parsed = parse_azure_speech_assessment(resp_json)
         ms_rate = float(settings.get('ms_rate_per_sec') or 36.11)
         credits_cost = max(1, int(round(dur_sec * ms_rate)))
-        updated_user = _deduct_desktop_credits(user_info['id'], credits_cost)
+        dur_sec_int = max(1, int(round(dur_sec)))
+        updated_user = _deduct_desktop_credits(
+            user_info['id'],
+            credits_cost,
+            service_name='microsoft_speech',
+            action_type='desktop_shadowing',
+            cost_units=dur_sec_int,
+        )
         return jsonify({
             'status': 'success',
             'result': parsed,
@@ -7466,6 +7506,12 @@ def api_desktop_proxy_shadowing():
             'credits_used_today': updated_user['credits_used_today'],
             'credit_limit': updated_user['credit_limit'],
         })
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        if e.code in (402, 403, 429):
+            set_api_error_flag('microsoft_speech', f"HTTP {e.code}: {err_body[:160]}")
+            get_db().commit()
+        return jsonify({'status': 'error', 'error': f'雲端發音評測失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
     except Exception as e:
         return jsonify({'status': 'error', 'error': f'雲端發音評測失敗：{e}'}), 500
     finally:
