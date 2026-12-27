@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.error
 from xml.sax.saxutils import escape as xml_escape
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, g, jsonify, Response, send_file, session
+from flask import Flask, render_template, request, redirect, url_for, flash, g, jsonify, Response, send_file, send_from_directory, session
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.utils import secure_filename
@@ -86,8 +86,25 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.6.1').strip() or 'v2.6.1'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.7.0').strip() or 'v2.7.0'
+DESKTOP_MAX_AUDIO_BYTES = 15 * 1024 * 1024
+DESKTOP_PROXY_RATE_MAX_HITS = 12
+DESKTOP_PROXY_RATE_WINDOW_SEC = 60
+DESKTOP_ANALYSIS_MAX_BODY_BYTES = 65536
+_VALID_TOPIC_VISIBILITIES = ('public', 'class', 'admin')
+_VALID_ACCESS_GROUPS = ('class', 'external')
+_ALLOWED_BUNDLE_AUDIO_EXTS = ('.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.webm', '.opus')
 _RATE_LIMIT_BUCKETS = {}
+
+
+def _normalize_visibility(val, default='class'):
+    v = (val or '').strip().lower()
+    return v if v in _VALID_TOPIC_VISIBILITIES else default
+
+
+def _normalize_access_group(val, default='class'):
+    v = (val or '').strip().lower()
+    return v if v in _VALID_ACCESS_GROUPS else default
 
 
 @app.context_processor
@@ -578,6 +595,10 @@ def get_system_settings():
         'azure_billing_client_id': (settings.get('azure_billing_client_id') or '').strip(),
         'azure_billing_client_secret': _decrypt_setting_value(settings.get('azure_billing_client_secret')) or '',
         'azure_billing_subscription_id': (settings.get('azure_billing_subscription_id') or '').strip(),
+        'desktop_min_version': (settings.get('desktop_min_version') or '1.0.0').strip() or '1.0.0',
+        'desktop_recommended_version': (settings.get('desktop_recommended_version') or '1.1.0').strip() or '1.1.0',
+        'desktop_release_repo': (settings.get('desktop_release_repo') or 'raystseng/hanyeok-studio-releases').strip() or 'raystseng/hanyeok-studio-releases',
+        'desktop_notice': (settings.get('desktop_notice') or '').strip(),
     }
 
 def deduct_system_balance(service_name, credits_spent):
@@ -909,9 +930,12 @@ def register():
         try:
             ac_keys = ac.keys()
             ac_credit_limit = ac['credit_limit'] if 'credit_limit' in ac_keys and ac['credit_limit'] is not None else 3000
+            ac_access_group = (ac['access_group'] if 'access_group' in ac_keys and ac['access_group'] else 'class').strip().lower()
+            if ac_access_group not in ('class', 'external'):
+                ac_access_group = 'class'
             cur.execute("""
-                INSERT INTO users (username, password_hash, role, token_limit, tokens_used_today, ms_duration_limit, ms_duration_used_today, credit_limit, credits_used_today, last_reset_date, admin_note, activation_code, created_at)
-                VALUES (?, ?, 'student', ?, 0, ?, 0, ?, 0, ?, ?, ?, ?)
+                INSERT INTO users (username, password_hash, role, token_limit, tokens_used_today, ms_duration_limit, ms_duration_used_today, credit_limit, credits_used_today, last_reset_date, admin_note, activation_code, access_group, created_at)
+                VALUES (?, ?, 'student', ?, 0, ?, 0, ?, 0, ?, ?, ?, ?, ?)
             """, (
                 username,
                 hashed_pw,
@@ -921,6 +945,7 @@ def register():
                 datetime.date.today().isoformat(),
                 note_text,
                 ac['code'],
+                ac_access_group,
                 now_str
             ))
             db.commit()
@@ -1463,6 +1488,113 @@ def get_submission_detail(mode, sub_id):
         }
     })
 
+def _build_learning_analysis_prompt(learning_summary_payload):
+    return f"""你是一位專業的韓語教學與逐步口譯期末考指導顧問。
+以下提供使用者的「逐步口譯（韓翻中／中翻韓）」與「影子跟讀（發音評測）」學習紀錄彙整數據（JSON 格式）。
+請你根據這些真實數據，客觀分析使用者的**擅長項目**、**不擅長／弱點項目**，以及**考前與後續練習最應該注意的地方**。
+
+【使用者學習數據彙整】：
+{json.dumps(learning_summary_payload, ensure_ascii=False)}
+
+【分析與防呆原則】：
+1. 只能依據上方數據中實際出現的題型、分類、分數、講評摘要與易錯韓文單字／音素進行分析，切勿憑空捏造未出現的弱點或題目。
+2. 若資料筆數偏少（例如 total < 5，或缺少口譯／跟讀其中一類），請在 `data_reliability_note` 誠實說明目前樣本數有限，並明確建議使用者補足哪一類練習（例如：建議至少累積 5 筆以上，含 3 筆口譯 + 2 筆跟讀；累積 10 筆以上涵蓋韓翻中與中翻韓最為準確）。
+3. 說明中若有引用韓文單字或音素，請直接標註並給予具體口型或詞彙／文法改善做法。
+
+【輸出 JSON 結構規範】：
+請務必回傳合法的 JSON 物件，全部使用**繁體中文**撰寫，包含下列欄位：
+- overall_summary (字串，2-3 句整體表現總評)
+- strengths (陣列，2-4 個物件，每個物件含 `title` 與 `detail` 兩個字串欄位，說明擅長的領域、語言方向或發音指標)
+- weaknesses (陣列，2-4 個物件，每個物件含 `title` 與 `detail` 兩個字串欄位，說明不擅長的地方、常漏譯或失分之文法／詞彙／音素模式)
+- attention_points (陣列，3-5 個物件，每個物件含 `title` 與 `detail` 兩個字串欄位，說明考前與練習時最該注意的關鍵事項與可執行練習策略)
+- data_reliability_note (字串，說明本次分析之資料量評估與建議累積筆數)
+"""
+
+
+def _run_learning_analysis_gemini(learning_summary_payload, settings, is_dry_run=0):
+    """無狀態執行 AI 學習強弱項分析，回傳 (analysis_dict, in_tokens, out_tokens)。"""
+    prompt_text = _build_learning_analysis_prompt(learning_summary_payload)
+    estimated_in_tokens = max(500, len(prompt_text) // 2)
+    counts = (learning_summary_payload.get('record_counts') or {}) if isinstance(learning_summary_payload, dict) else {}
+    total_count = int(counts.get('total') or 0)
+    interp_count = int(counts.get('interpreting') or 0)
+    shadow_count = int(counts.get('shadowing') or 0)
+
+    if is_dry_run:
+        ist = (learning_summary_payload.get('interpreting_stats') or {}) if isinstance(learning_summary_payload, dict) else {}
+        sst = (learning_summary_payload.get('shadowing_stats') or {}) if isinstance(learning_summary_payload, dict) else {}
+        ko_avg = ist.get('ko_to_zh_avg')
+        zh_avg = ist.get('zh_to_ko_avg')
+        pron_avg = sst.get('pronunciation_avg')
+        weak_list = sst.get('frequent_weak_words') or []
+        top_weak = weak_list[0].get('word') if weak_list and isinstance(weak_list[0], dict) else "（暫無低於 50 分單字）"
+        analysis_dict = {
+            "overall_summary": f"目前共彙整 {total_count} 筆有效紀錄（口譯 {interp_count} 筆、跟讀 {shadow_count} 筆）。" + (
+                f"韓翻中平均 {ko_avg} 分、中翻韓平均 {zh_avg} 分，" if (ko_avg is not None and zh_avg is not None) else ""
+            ) + (f"跟讀發音綜合平均 {pron_avg} 分。" if pron_avg is not None else "整體練習方向明確，可透過針對性複習再拉高穩定度。"),
+            "strengths": [
+                {
+                    "title": "基礎架構與語意掌握穩定",
+                    "detail": "從近期練習得分來看，你對主要句意與段落邏輯的掌握具備一定基礎，能順利完成多數段落的錄音輸出。"
+                },
+                {
+                    "title": "持續複習與雙軌練習習慣",
+                    "detail": "能結合逐步口譯與影子跟讀紀錄累積數據，有助於同時強化聽解反應與韓語發音流暢度。"
+                }
+            ],
+            "weaknesses": [
+                {
+                    "title": "高頻易錯單字與細部音素穩定度",
+                    "detail": f"目前紀錄中需要優先留意如「{top_weak}」等易失分詞彙，建議搭配原檔男／女聲做單字對照回放，修正收音與連音細節。"
+                },
+                {
+                    "title": "長句訊息完整度與目標語自然度",
+                    "detail": "在資訊密度較高的段落中，容易出現次要修飾語漏譯或敬語句尾切換不夠果斷的情況。"
+                }
+            ],
+            "attention_points": [
+                {
+                    "title": "考前優先複習高頻易錯單字清單",
+                    "detail": "先針對低於 50 分的韓文單字反覆聽原檔並跟讀，直到最新得分穩定突破 80 分。"
+                },
+                {
+                    "title": "口譯筆記聚焦「動詞句尾與轉折詞」",
+                    "detail": "聽題時優先記下關鍵動詞、數字與語氣轉折，避免因為卡在單一專有名詞而漏掉後半句主旨。"
+                },
+                {
+                    "title": "均衡練習韓翻中與中翻韓",
+                    "detail": "若某個翻譯方向紀錄較少，考前建議補齊練習次數，確保雙向切換都能維持穩定語速與敬語準確度。"
+                }
+            ],
+            "data_reliability_note": (
+                f"目前共有 {total_count} 筆紀錄。" +
+                ("樣本數仍偏少，建議至少累積 5 筆以上（含 3 筆口譯 + 2 筆跟讀），達 10 筆以上涵蓋不同主題時分析會最準確。" if total_count < 5 else "已達基本分析門檻；若持續累積至 10 筆以上並涵蓋雙向口譯與跟讀，趨勢判斷會更加精準。")
+            )
+        }
+        return analysis_dict, estimated_in_tokens, 480
+
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    payload = {
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "temperature": 0.25,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {"thinkingLevel": "low"}
+        }
+    }
+    resp_json = call_gemini_generate_content(
+        gemini_key, payload, timeout=60, preferred_model=settings.get('gemini_model', 'gemini-3.8-flash')
+    )
+    analysis_dict = extract_gemini_json(resp_json)
+    usage_meta = resp_json.get('usageMetadata', {})
+    in_tokens = int(usage_meta.get('promptTokenCount') or estimated_in_tokens)
+    out_tokens = int(usage_meta.get('candidatesTokenCount') or 0) + int(usage_meta.get('thoughtsTokenCount') or 0)
+    if out_tokens == 0:
+        out_tokens = 480
+    return analysis_dict, in_tokens, out_tokens
+
+
 def _build_learning_history_prompt_and_stats(cur, user_id):
     cur.execute("""
         SELECT s.id, s.topic_id, s.mode_type, s.translation_score AS score, s.ai_feedback, s.created_at,
@@ -1632,26 +1764,7 @@ def _build_learning_history_prompt_and_stats(cur, user_id):
         }
     }
 
-    prompt_text = f"""你是一位專業的韓語教學與逐步口譯期末考指導顧問。
-以下提供使用者近 30 天內的「逐步口譯（韓翻中／中翻韓）」與「影子跟讀（發音評測）」學習紀錄彙整數據（JSON 格式）。
-請你根據這些真實數據，客觀分析使用者的**擅長項目**、**不擅長／弱點項目**，以及**考前與後續練習最應該注意的地方**。
-
-【使用者近 30 天學習數據彙整】：
-{json.dumps(learning_summary_payload, ensure_ascii=False)}
-
-【分析與防呆原則】：
-1. 只能依據上方數據中實際出現的題型、分類、分數、講評摘要與易錯韓文單字／音素進行分析，切勿憑空捏造未出現的弱點或題目。
-2. 若資料筆數偏少（例如 total < 5，或缺少口譯／跟讀其中一類），請在 `data_reliability_note` 誠實說明目前樣本數有限，並明確建議使用者補足哪一類練習（例如：建議至少累積 5 筆以上，含 3 筆口譯 + 2 筆跟讀；累積 10 筆以上涵蓋韓翻中與中翻韓最為準確）。
-3. 說明中若有引用韓文單字或音素，請直接標註並給予具體口型或詞彙／文法改善做法。
-
-【輸出 JSON 結構規範】：
-請務必回傳合法的 JSON 物件，全部使用**繁體中文**撰寫，包含下列欄位：
-- overall_summary (字串，2-3 句整體表現總評)
-- strengths (陣列，2-4 個物件，每個物件含 `title` 與 `detail` 兩個字串欄位，說明擅長的領域、語言方向或發音指標)
-- weaknesses (陣列，2-4 個物件，每個物件含 `title` 與 `detail` 兩個字串欄位，說明不擅長的地方、常漏譯或失分之文法／詞彙／音素模式)
-- attention_points (陣列，3-5 個物件，每個物件含 `title` 與 `detail` 兩個字串欄位，說明考前與練習時最該注意的關鍵事項與可執行練習策略)
-- data_reliability_note (字串，說明本次分析之資料量評估與建議累積筆數)
-"""
+    prompt_text = _build_learning_analysis_prompt(learning_summary_payload)
     estimated_in_tokens = max(500, len(prompt_text) // 2)
     return {
         "total_count": total_count,
@@ -1751,102 +1864,26 @@ def analyze_learning_history():
             "error": "目前近 30 天內尚無任何口譯或跟讀練習紀錄，無法進行 AI 分析。建議先完成至少 5 筆練習（含口譯與跟讀）後再使用此功能。"
         }), 400
 
-    analysis_dict = None
-    in_tokens = estimated_in_tokens
-    out_tokens = 480
-
-    if is_dry_run:
-        print("\n" + "="*80)
-        print("[DRY RUN 模擬送出] 大型語言模型 個人學習紀錄強弱項分析 API 格式預覽：")
-        print(json.dumps({
-            "model": settings.get('gemini_model', 'gemini-3.8-flash'),
-            "record_counts": learning_summary_payload["record_counts"],
-            "estimated_input_tokens": estimated_in_tokens
-        }, indent=2, ensure_ascii=False))
-        print("="*80 + "\n")
-
-        ko_avg = learning_summary_payload["interpreting_stats"]["ko_to_zh_avg"]
-        zh_avg = learning_summary_payload["interpreting_stats"]["zh_to_ko_avg"]
-        pron_avg = learning_summary_payload["shadowing_stats"]["pronunciation_avg"]
-        top_weak = weak_words_summary[0]["word"] if weak_words_summary else "（暫無低於 50 分單字）"
-        analysis_dict = {
-            "overall_summary": f"目前共彙整 {total_count} 筆有效紀錄（口譯 {interp_count} 筆、跟讀 {shadow_count} 筆）。" + (
-                f"韓翻中平均 {ko_avg} 分、中翻韓平均 {zh_avg} 分，" if (ko_avg is not None and zh_avg is not None) else ""
-            ) + (f"跟讀發音綜合平均 {pron_avg} 分。" if pron_avg is not None else "整體練習方向明確，可透過針對性複習再拉高穩定度。"),
-            "strengths": [
-                {
-                    "title": "基礎架構與語意掌握穩定",
-                    "detail": "從近期練習得分來看，你對主要句意與段落邏輯的掌握具備一定基礎，能順利完成多數段落的錄音輸出。"
-                },
-                {
-                    "title": "持續複習與雙軌練習習慣",
-                    "detail": "能結合逐步口譯與影子跟讀紀錄累積數據，有助於同時強化聽解反應與韓語發音流暢度。"
-                }
-            ],
-            "weaknesses": [
-                {
-                    "title": "高頻易錯單字與細部音素穩定度",
-                    "detail": f"目前紀錄中需要優先留意如「{top_weak}」等易失分詞彙，建議搭配原檔男／女聲做單字對照回放，修正收音與連音細節。"
-                },
-                {
-                    "title": "長句訊息完整度與目標語自然度",
-                    "detail": "在資訊密度較高的段落中，容易出現次要修飾語漏譯或敬語句尾切換不夠果斷的情況。"
-                }
-            ],
-            "attention_points": [
-                {
-                    "title": "考前優先複習高頻易錯單字清單",
-                    "detail": "先針對低於 50 分的韓文單字反覆聽原檔並跟讀，直到最新得分穩定突破 80 分。"
-                },
-                {
-                    "title": "口譯筆記聚焦「動詞句尾與轉折詞」",
-                    "detail": "聽題時優先記下關鍵動詞、數字與語氣轉折，避免因為卡在單一專有名詞而漏掉後半句主旨。"
-                },
-                {
-                    "title": "均衡練習韓翻中與中翻韓",
-                    "detail": "若某個翻譯方向紀錄較少，考前建議補齊練習次數，確保雙向切換都能維持穩定語速與敬語準確度。"
-                }
-            ],
-            "data_reliability_note": (
-                f"目前共有 {total_count} 筆紀錄。" +
-                ("樣本數仍偏少，建議至少累積 5 筆以上（含 3 筆口譯 + 2 筆跟讀），達 10 筆以上涵蓋不同主題時分析會最準確。" if total_count < 5 else "已達基本分析門檻；若持續累積至 10 筆以上並涵蓋雙向口譯與跟讀，趨勢判斷會更加精準。")
-            )
-        }
-    else:
-        try:
-            payload = {
-                "contents": [{"parts": [{"text": prompt_text}]}],
-                "generationConfig": {
-                    "temperature": 0.25,
-                    "responseMimeType": "application/json",
-                    "maxOutputTokens": 4096,
-                    "thinkingConfig": {"thinkingLevel": "low"}
-                }
-            }
-            resp_json = call_gemini_generate_content(
-                gemini_key, payload, timeout=60, preferred_model=settings.get('gemini_model', 'gemini-3.8-flash')
-            )
-            analysis_dict = extract_gemini_json(resp_json)
-            usage_meta = resp_json.get('usageMetadata', {})
-            in_tokens = int(usage_meta.get('promptTokenCount') or estimated_in_tokens)
-            out_tokens = int(usage_meta.get('candidatesTokenCount') or 0) + int(usage_meta.get('thoughtsTokenCount') or 0)
-            if out_tokens == 0:
-                out_tokens = 480
+    try:
+        analysis_dict, in_tokens, out_tokens = _run_learning_analysis_gemini(
+            learning_summary_payload, settings, is_dry_run=is_dry_run
+        )
+        if not is_dry_run:
             set_api_error_flag('gemini', '')
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='ignore')
-            try:
-                err_msg = json.loads(err_body).get('error', {}).get('message', str(e))
-            except Exception:
-                err_msg = err_body[:200] or str(e)
-            if e.code in (402, 403, 429):
-                set_api_error_flag('gemini', f"HTTP {e.code}: {err_msg[:160]}")
-                db.commit()
-            user_err = f"大型語言模型 API 呼叫失敗 ({e.code})：{err_msg}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 學習分析，請聯繫管理員協助處理。"
-            return jsonify({"success": False, "error": user_err}), 400
-        except Exception as e:
-            user_err = f"AI 學習分析失敗：{str(e)}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 學習分析，請聯繫管理員協助處理。"
-            return jsonify({"success": False, "error": user_err}), 400
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        try:
+            err_msg = json.loads(err_body).get('error', {}).get('message', str(e))
+        except Exception:
+            err_msg = err_body[:200] or str(e)
+        if e.code in (402, 403, 429):
+            set_api_error_flag('gemini', f"HTTP {e.code}: {err_msg[:160]}")
+            db.commit()
+        user_err = f"大型語言模型 API 呼叫失敗 ({e.code})：{err_msg}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 學習分析，請聯繫管理員協助處理。"
+        return jsonify({"success": False, "error": user_err}), 400
+    except Exception as e:
+        user_err = f"AI 學習分析失敗：{str(e)}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 學習分析，請聯繫管理員協助處理。"
+        return jsonify({"success": False, "error": user_err}), 400
 
     total_tokens = in_tokens + out_tokens
     actual_credits = math.ceil(
@@ -2488,6 +2525,173 @@ def extract_gemini_json(resp_json):
         raise ValueError("模型輸出超過長度上限導致 JSON 截斷")
     raise ValueError("無法解析模型回傳之 JSON 格式")
 
+def _grade_interpreting_two_stage(wav_full_path, direction, source_ref_text, target_ref_text, settings, is_dry_run=0, estimated_tokens=1000):
+    """兩階段隔離口譯評分核心（階段一純音檔盲聽寫＋語調分析、階段二純文字對照評分），供網頁版與桌面代理共用。"""
+    direction = 'zh-to-ko' if (direction or '').strip().lower() == 'zh-to-ko' else 'ko-to-zh'
+    if direction == 'zh-to-ko':
+        step1_prompt = """你是一位嚴謹的韓語語音聽寫與語調分析專家。
+請仔細聆聽這段音檔，完成以下兩項任務，並嚴格以 JSON 回傳：
+1. `spoken_transcript`（韓文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的韓語內容（包含口誤、停頓、重複或中斷；若夾雜中文詞彙請照實寫出）。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸中文未口譯成韓語，請填「（未偵測到有效的韓語口譯內容）」。
+2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，分析說話者的韓語語調高低起伏、抑揚頓挫、情緒態度與語氣張力、連音自然度、語速與停頓節奏，以及口說自信度。
+
+請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位。"""
+    else:
+        step1_prompt = """你是一位嚴謹的繁體中文語音聽寫與語調分析專家。
+請仔細聆聽這段音檔，完成以下兩項任務，並嚴格以 JSON 回傳：
+1. `spoken_transcript`（繁體中文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的繁體中文內容（包含猶豫贅詞如「那個」、「然後」、口誤或自我修正）。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸韓文未口譯成中文，請填「（未偵測到有效的中文口譯內容）」。
+2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，分析說話者的聲音語調起伏、情感溫度、語氣轉折傳達、咬字清晰度、換氣斷句與專業自信度。
+
+請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位。"""
+
+    def build_step2_grading_prompt(spoken_text):
+        if direction == 'zh-to-ko':
+            return f"""你是一位專業的韓文逐步口譯期末考評審考官。本場口譯方向為【中翻韓】。
+以下提供「使用者口譯錄音的實測逐字稿」，請將其與【原音題目原文（中文）】及【標準參考譯文（韓文）】進行嚴格比對與評分。
+
+【使用者實際口譯逐字稿（來自音檔盲聽寫）】：
+{spoken_text}
+
+【原音題目原文（中文）】：
+{source_ref_text or '（未提供原文逐字稿）'}
+
+【標準參考譯文（韓文）】：
+{target_ref_text or '（未提供參考譯文，請依據中文原文評估並生成標準韓文示範譯文）'}
+
+【防呆與誠信評分原則】：
+1. 若逐字稿顯示「（未偵測到有效的韓語口譯內容）」、空白或僅有少數無關詞彙，`translation_score` 必須給予 0 至 20 分，並在 `omission_error` 明確指出未偵測到有效口譯。
+2. 評分配比（滿分 100 分）：訊息完整度與關鍵詞精準度佔 50 分、韓語敬語格式體（하십시오체/해요체）與助詞語法正確度佔 30 分、表達自然度佔 20 分。
+
+請務必以合法 JSON 物件回傳，除韓語示範詞句與 `polished_text` 使用韓文外，講評欄位一律使用**繁體中文**撰寫，包含下列 5 個欄位：
+- translation_score (整數 0-100)
+- omission_error (文字，逐句比對使用者逐字稿與原文／參考譯文之漏譯、誤譯審查；若無漏譯請填「原意傳達完整，無重大漏譯」)
+- grammar_correction (文字，針對使用者逐字稿中的韓語敬語格式體、助詞搭配、句尾時態與中式韓語問題提出具體修正建議)
+- better_vocabulary (文字，推薦更地道、符合正式口譯場合的高級韓語詞彙與慣用搭配，並附繁體中文對照)
+- polished_text (文字，符合正式場合之完整地道韓文示範譯文)"""
+        return f"""你是一位專業的韓文逐步口譯期末考評審考官。本場口譯方向為【韓翻中】。
+以下提供「使用者口譯錄音的實測逐字稿」，請將其與【原音題目原文（韓文）】及【標準參考譯文（繁體中文）】進行嚴格比對與評分。
+
+【使用者實際口譯逐字稿（來自音檔盲聽寫）】：
+{spoken_text}
+
+【原音題目原文（韓文）】：
+{source_ref_text or '（未提供原文逐字稿）'}
+
+【標準參考譯文（繁體中文）】：
+{target_ref_text or '（未提供參考譯文，請依據韓文原文評估並生成標準繁體中文示範譯文）'}
+
+【防呆與誠信評分原則】：
+1. 若逐字稿顯示「（未偵測到有效的中文口譯內容）」、空白或僅有少數無關詞彙，`translation_score` 必須給予 0 至 20 分，並在 `omission_error` 明確指出未偵測到有效口譯。
+2. 評分配比（滿分 100 分）：韓語原音聽解精確度與訊息完整度佔 50 分、中文母語語序通順度與修辭精煉度佔 30 分、語意準確與專業度佔 20 分。
+
+請務必以合法 JSON 物件回傳，所有欄位一律使用**繁體中文**撰寫（分析韓文原文考點時可附上韓文詞彙對照），包含下列 5 個欄位：
+- translation_score (整數 0-100)
+- omission_error (文字，比對使用者逐字稿與韓文原文／參考譯文之聽解漏譯、誤譯與關鍵語法盲點分析；若完整掌握請填「韓語原音要點完整掌握，無重大漏譯」)
+- grammar_correction (文字，針對使用者逐字稿中的中文句型通順度、韓式中文語序糾正與修辭優化建議)
+- better_vocabulary (文字，推薦更專業精確的繁體中文口譯術語、四字格或正式表達對照)
+- polished_text (文字，潤飾後之典雅流暢繁體中文示範譯文)"""
+
+    if is_dry_run:
+        if direction == 'zh-to-ko':
+            ai_feedback_dict = {
+                "spoken_transcript": "안녕하십니까? 바쁘신 와중에 오늘 회의에 참석해 주셔서 감사합니다.",
+                "translation_score": 88,
+                "omission_error": "中文原意理解準確，專有名詞韓文轉換得當，無重大漏譯。",
+                "grammar_correction": "韓語格式體尊稱（하십시오체）運用得宜，主格助詞與受格助詞使用精確，擺脫中式生硬直譯。",
+                "better_vocabulary": "귀빈 여러분 (各位貴賓)、협력 관계를 공고히 하다 (深化合作關係)",
+                "prosody_feedback": "韓語終結詞尾抑揚頓挫得宜，句尾敬語清晰明確，語氣誠懇且具現場感。",
+                "polished_text": target_ref_text or "안녕하십니까? 바쁘신 가운데 오늘 회의에 참석해 주신 모든 분들께 감사드립니다."
+            }
+        else:
+            ai_feedback_dict = {
+                "spoken_transcript": "各位好，非常感謝各位在百忙之中出席今天的會議。",
+                "translation_score": 88,
+                "omission_error": "韓語原音數字、專有名詞與語氣轉折掌握完整，聽力理解精準。",
+                "grammar_correction": "中文母語表達自然流暢，語序符合道地中文習慣，未出現生搬硬套之韓式中文。",
+                "better_vocabulary": "齊聚一堂、深入交流、深化合作關係",
+                "prosody_feedback": "中文咬字清晰，語速均勻，語調起伏能呼應原講者熱情與重視，展現專業口譯員台風。",
+                "polished_text": target_ref_text or "各位好，非常感謝各位在百忙之中出席今天的會議。"
+            }
+        return ai_feedback_dict, int(estimated_tokens), 400
+
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    preferred_model = settings.get('gemini_model', 'gemini-3.8-flash')
+    audio_mime, audio_b64 = prepare_gemini_audio_part(wav_full_path)
+
+    total_in_tokens = 0
+    total_out_tokens = 0
+
+    payload_step1 = {
+        "contents": [{
+            "parts": [
+                {"text": step1_prompt},
+                {"inline_data": {"mime_type": audio_mime, "data": audio_b64}}
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 2048,
+            "thinkingConfig": {"thinkingLevel": "low"}
+        }
+    }
+    try:
+        resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
+        step1_json = extract_gemini_json(resp1)
+    except ValueError:
+        payload_step1["generationConfig"]["temperature"] = 0.0
+        resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
+        step1_json = extract_gemini_json(resp1)
+    u1 = resp1.get('usageMetadata', {})
+    total_in_tokens += int(u1.get('promptTokenCount') or estimated_tokens)
+    total_out_tokens += int(u1.get('candidatesTokenCount') or 0) + int(u1.get('thoughtsTokenCount') or 0)
+
+    spoken_transcript = (step1_json.get('spoken_transcript') or '').strip()
+    prosody_feedback = (step1_json.get('prosody_feedback') or '').strip() or '發音與語調表現已記錄。'
+
+    step2_prompt = build_step2_grading_prompt(spoken_transcript or '（未偵測到有效語音內容）')
+    payload_step2 = {
+        "contents": [{
+            "parts": [{"text": step2_prompt}]
+        }],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {"thinkingLevel": "low"}
+        }
+    }
+    try:
+        resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
+        step2_json = extract_gemini_json(resp2)
+    except ValueError:
+        payload_step2["generationConfig"]["temperature"] = 0.0
+        resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
+        step2_json = extract_gemini_json(resp2)
+    u2 = resp2.get('usageMetadata', {})
+    total_in_tokens += int(u2.get('promptTokenCount') or 0)
+    total_out_tokens += int(u2.get('candidatesTokenCount') or 0) + int(u2.get('thoughtsTokenCount') or 0)
+
+    raw_score = step2_json.get('translation_score', 0)
+    try:
+        score_val = float(str(raw_score).replace('分', '').strip())
+    except Exception:
+        score_val = 0.0
+    score_val = round(max(0.0, min(100.0, score_val)), 1)
+    if score_val.is_integer():
+        score_val = int(score_val)
+
+    ai_feedback_dict = {
+        "spoken_transcript": spoken_transcript,
+        "translation_score": score_val,
+        "omission_error": step2_json.get('omission_error', ''),
+        "grammar_correction": step2_json.get('grammar_correction', ''),
+        "better_vocabulary": step2_json.get('better_vocabulary', ''),
+        "prosody_feedback": prosody_feedback,
+        "polished_text": step2_json.get('polished_text', '')
+    }
+    return ai_feedback_dict, (total_in_tokens if total_in_tokens > 0 else int(estimated_tokens)), (total_out_tokens if total_out_tokens > 0 else 400)
+
+
 @app.route('/api/submit_interpreting', methods=['POST'])
 @login_required
 def submit_interpreting():
@@ -2567,206 +2771,35 @@ def submit_interpreting():
         if sent_rows:
             source_ref_text = " ".join([r['source_text'] for r in sent_rows if r['source_text']])
         
-    # ==================== 兩階段隔離評分：階段一（純音檔盲聽寫 + 語調感情分析，不給原文與參考譯文，徹底杜絕污染） ====================
-    if direction == 'zh-to-ko':
-        step1_prompt = """你是一位嚴謹的韓語語音聽寫與語調分析專家。
-請仔細聆聽這段音檔，完成以下兩項任務，並嚴格以 JSON 回傳：
-1. `spoken_transcript`（韓文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的韓語內容（包含口誤、停頓、重複或中斷；若夾雜中文詞彙請照實寫出）。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸中文未口譯成韓語，請填「（未偵測到有效的韓語口譯內容）」。
-2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，分析說話者的韓語語調高低起伏、抑揚頓挫、情緒態度與語氣張力、連音自然度、語速與停頓節奏，以及口說自信度。
-
-請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位。"""
-    else:
-        step1_prompt = """你是一位嚴謹的繁體中文語音聽寫與語調分析專家。
-請仔細聆聽這段音檔，完成以下兩項任務，並嚴格以 JSON 回傳：
-1. `spoken_transcript`（繁體中文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的繁體中文內容（包含猶豫贅詞如「那個」、「然後」、口誤或自我修正）。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸韓文未口譯成中文，請填「（未偵測到有效的中文口譯內容）」。
-2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，分析說話者的聲音語調起伏、情感溫度、語氣轉折傳達、咬字清晰度、換氣斷句與專業自信度。
-
-請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位。"""
-
-    # ==================== 階段二提示詞建構函式（純文字比對：將階段一誠實聽寫的逐字稿對照原文與參考譯文評分） ====================
-    def build_step2_grading_prompt(spoken_text):
-        if direction == 'zh-to-ko':
-            return f"""你是一位專業的韓文逐步口譯期末考評審考官。本場口譯方向為【中翻韓】。
-以下提供「使用者口譯錄音的實測逐字稿」，請將其與【原音題目原文（中文）】及【標準參考譯文（韓文）】進行嚴格比對與評分。
-
-【使用者實際口譯逐字稿（來自音檔盲聽寫）】：
-{spoken_text}
-
-【原音題目原文（中文）】：
-{source_ref_text or '（未提供原文逐字稿）'}
-
-【標準參考譯文（韓文）】：
-{target_ref_text or '（未提供參考譯文，請依據中文原文評估並生成標準韓文示範譯文）'}
-
-【防呆與誠信評分原則】：
-1. 若逐字稿顯示「（未偵測到有效的韓語口譯內容）」、空白或僅有少數無關詞彙，`translation_score` 必須給予 0 至 20 分，並在 `omission_error` 明確指出未偵測到有效口譯。
-2. 評分配比（滿分 100 分）：訊息完整度與關鍵詞精準度佔 50 分、韓語敬語格式體（하십시오체/해요체）與助詞語法正確度佔 30 分、表達自然度佔 20 分。
-
-請務必以合法 JSON 物件回傳，除韓語示範詞句與 `polished_text` 使用韓文外，講評欄位一律使用**繁體中文**撰寫，包含下列 5 個欄位：
-- translation_score (整數 0-100)
-- omission_error (文字，逐句比對使用者逐字稿與原文／參考譯文之漏譯、誤譯審查；若無漏譯請填「原意傳達完整，無重大漏譯」)
-- grammar_correction (文字，針對使用者逐字稿中的韓語敬語格式體、助詞搭配、句尾時態與中式韓語問題提出具體修正建議)
-- better_vocabulary (文字，推薦更地道、符合正式口譯場合的高級韓語詞彙與慣用搭配，並附繁體中文對照)
-- polished_text (文字，符合正式場合之完整地道韓文示範譯文)"""
-        else:
-            return f"""你是一位專業的韓文逐步口譯期末考評審考官。本場口譯方向為【韓翻中】。
-以下提供「使用者口譯錄音的實測逐字稿」，請將其與【原音題目原文（韓文）】及【標準參考譯文（繁體中文）】進行嚴格比對與評分。
-
-【使用者實際口譯逐字稿（來自音檔盲聽寫）】：
-{spoken_text}
-
-【原音題目原文（韓文）】：
-{source_ref_text or '（未提供原文逐字稿）'}
-
-【標準參考譯文（繁體中文）】：
-{target_ref_text or '（未提供參考譯文，請依據韓文原文評估並生成標準繁體中文示範譯文）'}
-
-【防呆與誠信評分原則】：
-1. 若逐字稿顯示「（未偵測到有效的中文口譯內容）」、空白或僅有少數無關詞彙，`translation_score` 必須給予 0 至 20 分，並在 `omission_error` 明確指出未偵測到有效口譯。
-2. 評分配比（滿分 100 分）：韓語原音聽解精確度與訊息完整度佔 50 分、中文母語語序通順度與修辭精煉度佔 30 分、語意準確與專業度佔 20 分。
-
-請務必以合法 JSON 物件回傳，所有欄位一律使用**繁體中文**撰寫（分析韓文原文考點時可附上韓文詞彙對照），包含下列 5 個欄位：
-- translation_score (整數 0-100)
-- omission_error (文字，比對使用者逐字稿與韓文原文／參考譯文之聽解漏譯、誤譯與關鍵語法盲點分析；若完整掌握請填「韓語原音要點完整掌握，無重大漏譯」)
-- grammar_correction (文字，針對使用者逐字稿中的中文句型通順度、韓式中文語序糾正與修辭優化建議)
-- better_vocabulary (文字，推薦更專業精確的繁體中文口譯術語、四字格或正式表達對照)
-- polished_text (文字，潤飾後之典雅流暢繁體中文示範譯文)"""
-
-    ai_feedback_dict = None
-    total_in_tokens = 0
-    total_out_tokens = 0
-    
-    if is_dry_run:
-        dir_name = '中翻韓' if direction == 'zh-to-ko' else '韓翻中'
-        dir_desc = "中翻韓 (母語翻外語)" if direction == "zh-to-ko" else "韓翻中 (外語翻母語)"
-        
-        print("\n" + "="*80)
-        print(f"[DRY RUN 模擬送出] 大型語言模型 逐步口譯兩階段隔離評審 API ({dir_name}) 格式預覽：")
-        gemini_payload_preview = {
-            "model": settings.get('gemini_model', 'gemini-3.8-flash'),
-            "direction": dir_desc,
-            "step1_blind_audio_transcription": {
-                "prompt": step1_prompt,
-                "audio_bytes": audio_size_bytes,
-                "duration_seconds_est": round(estimated_audio_sec, 2)
-            },
-            "step2_text_grading_preview": build_step2_grading_prompt("<STEP1_SPOKEN_TRANSCRIPT>")
-        }
-        print(json.dumps(gemini_payload_preview, indent=2, ensure_ascii=False))
-        print("="*80 + "\n")
-        
-        if direction == 'zh-to-ko':
-            ai_feedback_dict = {
-                "spoken_transcript": "안녕하십니까? 바쁘신 와중에 오늘 회의에 참석해 주셔서 감사합니다.",
-                "translation_score": 88,
-                "omission_error": "中文原意理解準確，專有名詞韓文轉換得當，無重大漏譯。",
-                "grammar_correction": "韓語格式體尊稱（하십시오체）運用得宜，主格助詞與受格助詞使用精確，擺脫中式生硬直譯。",
-                "better_vocabulary": "귀빈 여러분 (各位貴賓)、협력 관계를 공고히 하다 (深化合作關係)",
-                "prosody_feedback": "韓語終結詞尾抑揚頓挫得宜，句尾敬語清晰明確，語氣誠懇且具現場感。",
-                "polished_text": target_ref_text or "안녕하십니까? 바쁘신 가운데 오늘 회의에 참석해 주신 모든 분들께 감사드립니다."
-            }
-        else:
-            ai_feedback_dict = {
-                "spoken_transcript": "各位好，非常感謝各位在百忙之中出席今天的會議。",
-                "translation_score": 88,
-                "omission_error": "韓語原音數字、專有名詞與語氣轉折掌握完整，聽力理解精準。",
-                "grammar_correction": "中文母語表達自然流暢，語序符合道地中文習慣，未出現生搬硬套之韓式中文。",
-                "better_vocabulary": "齊聚一堂、深入交流、深化合作關係",
-                "prosody_feedback": "中文咬字清晰，語速均勻，語調起伏能呼應原講者熱情與重視，展現專業口譯員台風。",
-                "polished_text": target_ref_text or "各位好，非常感謝各位在百忙之中出席今天的會議。"
-            }
-    else:
-        # 真實呼叫大型語言模型 API（兩階段隔離，徹底防止參考譯文污染聽寫）
-        try:
-            wav_full_path = os.path.join(app.root_path, audio_path.lstrip('/'))
-            audio_mime, audio_b64 = prepare_gemini_audio_part(wav_full_path)
-            preferred_model = settings.get('gemini_model', 'gemini-3.8-flash')
-
-            # 階段一：盲聽寫 + 語調感情分析（不含任何原文與參考譯文）
-            payload_step1 = {
-                "contents": [{
-                    "parts": [
-                        {"text": step1_prompt},
-                        {"inline_data": {"mime_type": audio_mime, "data": audio_b64}}
-                    ]
-                }],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                    "maxOutputTokens": 2048,
-                    "thinkingConfig": {"thinkingLevel": "low"}
-                }
-            }
-            try:
-                resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
-                step1_json = extract_gemini_json(resp1)
-            except ValueError:
-                payload_step1["generationConfig"]["temperature"] = 0.0
-                resp1 = call_gemini_generate_content(gemini_key, payload_step1, timeout=45, preferred_model=preferred_model)
-                step1_json = extract_gemini_json(resp1)
-            u1 = resp1.get('usageMetadata', {})
-            total_in_tokens += int(u1.get('promptTokenCount') or estimated_tokens)
-            total_out_tokens += int(u1.get('candidatesTokenCount') or 0) + int(u1.get('thoughtsTokenCount') or 0)
-
-            spoken_transcript = (step1_json.get('spoken_transcript') or '').strip()
-            prosody_feedback = (step1_json.get('prosody_feedback') or '').strip() or '發音與語調表現已記錄。'
-
-            # 階段二：純文字比對評分（將階段一的真實聽寫結果與原文、參考譯文比對）
-            step2_prompt = build_step2_grading_prompt(spoken_transcript or '（未偵測到有效語音內容）')
-            payload_step2 = {
-                "contents": [{
-                    "parts": [{"text": step2_prompt}]
-                }],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "responseMimeType": "application/json",
-                    "maxOutputTokens": 4096,
-                    "thinkingConfig": {"thinkingLevel": "low"}
-                }
-            }
-            try:
-                resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
-                step2_json = extract_gemini_json(resp2)
-            except ValueError:
-                payload_step2["generationConfig"]["temperature"] = 0.0
-                resp2 = call_gemini_generate_content(gemini_key, payload_step2, timeout=35, preferred_model=preferred_model)
-                step2_json = extract_gemini_json(resp2)
-            u2 = resp2.get('usageMetadata', {})
-            total_in_tokens += int(u2.get('promptTokenCount') or 0)
-            total_out_tokens += int(u2.get('candidatesTokenCount') or 0) + int(u2.get('thoughtsTokenCount') or 0)
-
-            ai_feedback_dict = {
-                "spoken_transcript": spoken_transcript,
-                "translation_score": step2_json.get('translation_score', 0),
-                "omission_error": step2_json.get('omission_error', ''),
-                "grammar_correction": step2_json.get('grammar_correction', ''),
-                "better_vocabulary": step2_json.get('better_vocabulary', ''),
-                "prosody_feedback": prosody_feedback,
-                "polished_text": step2_json.get('polished_text', '')
-            }
+    try:
+        wav_full_path = os.path.join(app.root_path, audio_path.lstrip('/')) if not is_dry_run else phys_audio_path
+        ai_feedback_dict, in_tokens, out_tokens = _grade_interpreting_two_stage(
+            wav_full_path,
+            direction,
+            source_ref_text,
+            target_ref_text,
+            settings,
+            is_dry_run=is_dry_run,
+            estimated_tokens=estimated_tokens,
+        )
+        if not is_dry_run:
             set_api_error_flag('gemini', '')
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='ignore')
-            try:
-                err_json = json.loads(err_body)
-                err_msg = err_json.get('error', {}).get('message', str(e))
-            except Exception:
-                err_msg = err_body[:200] or str(e)
-            if e.code in (402, 403, 429):
-                set_api_error_flag('gemini', f"HTTP {e.code}: {err_msg[:160]}")
-                db.commit()
-            user_err = f"大型語言模型 API 呼叫失敗 ({e.code})：{err_msg}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 口譯評估，請聯繫管理員協助處理。"
-            return jsonify({"success": False, "error": user_err}), 400
-        except Exception as e:
-            user_err = f"大型語言模型連線或評估失敗：{str(e)}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 口譯評估，請聯繫管理員協助處理。"
-            return jsonify({"success": False, "error": user_err}), 400
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        try:
+            err_json = json.loads(err_body)
+            err_msg = err_json.get('error', {}).get('message', str(e))
+        except Exception:
+            err_msg = err_body[:200] or str(e)
+        if e.code in (402, 403, 429):
+            set_api_error_flag('gemini', f"HTTP {e.code}: {err_msg[:160]}")
+            db.commit()
+        user_err = f"大型語言模型 API 呼叫失敗 ({e.code})：{err_msg}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 口譯評估，請聯繫管理員協助處理。"
+        return jsonify({"success": False, "error": user_err}), 400
+    except Exception as e:
+        user_err = f"大型語言模型連線或評估失敗：{str(e)}" if current_user.role == 'admin' else "系統目前暫時無法進行 AI 口譯評估，請聯繫管理員協助處理。"
+        return jsonify({"success": False, "error": user_err}), 400
 
-    if is_dry_run:
-        in_tokens = estimated_tokens
-        out_tokens = 400
-    else:
-        in_tokens = total_in_tokens if total_in_tokens > 0 else estimated_tokens
-        out_tokens = total_out_tokens if total_out_tokens > 0 else 400
     total_tokens = in_tokens + out_tokens
     actual_credits = math.ceil(in_tokens * (settings['gemini_input_rate_per_1k'] / 1000.0) + out_tokens * (settings['gemini_output_rate_per_1k'] / 1000.0))
 
@@ -2974,27 +3007,15 @@ def parse_azure_speech_assessment(resp_json):
         "words": words_list
     }
 
-def generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, allow_bundle_overdraft=False):
-    rem_credits, used_credits, credit_limit = check_and_refresh_user_quota(current_user.id)
+def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0):
+    """純運算核心：依據 Azure 發音評測數據產出韓語語音學深度講評，回傳 (coaching_dict, in_tokens, out_tokens)。"""
     estimated_tokens = 600
-    if not allow_bundle_overdraft and not is_dry_run and credit_limit >= 0 and rem_credits <= 0:
-        return None, f"今日剩餘點數不足（目前剩餘 {rem_credits} 點），已暫停使用，隔日將自動恢復額度。"
-
-    gemini_key = settings.get('gemini_api_key', '').strip()
-    if not is_dry_run and not gemini_key:
-        err_msg = (
-            "目前已關閉 Dry Run 模擬測試模式，但管理員尚未在後台設定大型語言模型 API Key，無法發送詳細分析請求。請至後台「系統總覽與設定」填入 API Key，或先開啟 Dry Run 模式。"
-            if current_user.role == 'admin' else
-            "系統目前暫時無法提供 AI 詳細分析，請聯繫管理員協助處理。"
-        )
-        return None, err_msg
-
-    words = eval_data.get('words', [])
-    weak_words = [w for w in words if w.get('score', 100) < 80 or w.get('error_type') != 'None']
+    words = eval_data.get('words', []) if isinstance(eval_data, dict) else []
+    weak_words = [w for w in words if float(w.get('score', 100) or 100) < 80 or (w.get('error_type') or 'None') != 'None']
     weak_words_summary = []
     for w in weak_words:
-        s_info = ", ".join([f"{s.get('syllable')}:{s.get('score')}分" for s in w.get('syllables', [])])
-        p_info = ", ".join([f"/{p.get('phoneme')}/:{p.get('score')}分" for p in w.get('phonemes', [])])
+        s_info = ", ".join([f"{s.get('syllable')}:{s.get('score')}分" for s in (w.get('syllables') or [])])
+        p_info = ", ".join([f"/{p.get('phoneme')}/:{p.get('score')}分" for p in (w.get('phonemes') or [])])
         detail_bracket = f"音節: {s_info}" + (f" | 音素: {p_info}" if p_info else "")
         weak_words_summary.append(f"- 單字: {w.get('word')} (得分 {w.get('score')}分, 狀態: {w.get('error_type')}) [{detail_bracket}]")
     weak_words_text = "\n".join(weak_words_summary) if weak_words_summary else "所有單字發音準確度皆達 80 分以上，無漏讀或誤讀，整體發音表現優異。"
@@ -3028,60 +3049,63 @@ def generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run
 - action_plan (文字，提供 2 至 3 條具體可執行的口型發音口訣與下一步跟讀練習建議，包含建議播放速度與練習焦點)
 """
 
-    coaching_dict = None
-    usage_meta = {}
     if is_dry_run:
-        print("\n" + "="*80)
-        print("[DRY RUN 模擬送出] 大型語言模型 影子跟讀詳細分析 API 格式預覽：")
-        preview = {
-            "model": "gemini-3.8-flash",
-            "generation_config": {
-                "temperature": 0.2,
-                "response_mime_type": "application/json"
-            },
-            "prompt_instruction": prompt_instruction,
-            "estimated_tokens": estimated_tokens
-        }
-        print(json.dumps(preview, indent=2, ensure_ascii=False))
-        print("="*80 + "\n")
         coaching_dict = {
             "overall_critique": "整體發音清晰度良好，韻律語調達 86 分，流暢度 85 分。語流推進大致平穩，但在長句後半段的呼吸節奏稍顯急促，導致部分詞尾的格式體尊稱音量略有衰減。",
             "weakness_diagnosis": "失分核心集中在「회의에」的「의」音節（48分）。在此處語境中，「의」作為屬格助詞時，母語者口語習慣弱化讀作 [에]，下顎微開即可；若刻意用力擠壓雙母音 [ㅢ]，反而會破壞語流連貫性。另外「참석해」（72分）需注意收音 ㄱ 遇 ㅎ 時的激音化（격음화），應自然連讀為爆破送氣的 [참서캐]。",
             "action_plan": "1. 口型口訣：助詞 의 舌位平放放鬆讀 [에]，雙唇放鬆勿過度滑動。\n2. 激音口訣：참석해 收音 ㄱ 自然過渡至 ㅋ，感受手掌前的微量氣流。\n3. 下一步建議先切換至 0.85x 速度，利用雙軌播放對比連音細節，熟練後再回到原速跟讀。"
         }
-    else:
-        try:
-            payload = {
-                "contents": [{"parts": [{"text": prompt_instruction}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "responseMimeType": "application/json",
-                    "thinkingConfig": {"thinkingLevel": "low"}
-                }
-            }
-            resp_json = call_gemini_generate_content(gemini_key, payload, timeout=90, preferred_model=settings.get('gemini_model', 'gemini-3.8-flash'))
-            coaching_dict = extract_gemini_json(resp_json)
-            usage_meta = resp_json.get('usageMetadata', {})
-            set_api_error_flag('gemini', '')
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='ignore')
-            if e.code in (402, 403, 429):
-                set_api_error_flag('gemini', f"HTTP {e.code}: {err_body[:160]}")
-                db.commit()
-            err_msg = f"大型語言模型 API 呼叫失敗 ({e.code})：{err_body[:200] or str(e)}" if current_user.role == 'admin' else "系統目前暫時無法提供 AI 詳細分析，請聯繫管理員協助處理。"
-            return None, err_msg
-        except Exception as e:
-            err_msg = f"大型語言模型詳細分析失敗：{str(e)}" if current_user.role == 'admin' else "系統目前暫時無法提供 AI 詳細分析，請聯繫管理員協助處理。"
-            return None, err_msg
+        return coaching_dict, estimated_tokens, 350
 
-    if is_dry_run:
-        in_tokens = estimated_tokens
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    payload = {
+        "contents": [{"parts": [{"text": prompt_instruction}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 2048,
+            "thinkingConfig": {"thinkingLevel": "low"}
+        }
+    }
+    resp_json = call_gemini_generate_content(gemini_key, payload, timeout=90, preferred_model=settings.get('gemini_model', 'gemini-3.8-flash'))
+    coaching_dict = extract_gemini_json(resp_json)
+    usage_meta = resp_json.get('usageMetadata', {})
+    in_tokens = int(usage_meta.get('promptTokenCount') or estimated_tokens)
+    out_tokens = int(usage_meta.get('candidatesTokenCount') or 0) + int(usage_meta.get('thoughtsTokenCount') or 0)
+    if out_tokens == 0:
         out_tokens = 350
-    else:
-        in_tokens = int(usage_meta.get('promptTokenCount') or estimated_tokens)
-        out_tokens = int(usage_meta.get('candidatesTokenCount') or 0) + int(usage_meta.get('thoughtsTokenCount') or 0)
-        if out_tokens == 0:
-            out_tokens = 350
+    return coaching_dict, in_tokens, out_tokens
+
+
+def generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, allow_bundle_overdraft=False):
+    rem_credits, used_credits, credit_limit = check_and_refresh_user_quota(current_user.id)
+    if not allow_bundle_overdraft and not is_dry_run and credit_limit >= 0 and rem_credits <= 0:
+        return None, f"今日剩餘點數不足（目前剩餘 {rem_credits} 點），已暫停使用，隔日將自動恢復額度。"
+
+    gemini_key = settings.get('gemini_api_key', '').strip()
+    if not is_dry_run and not gemini_key:
+        err_msg = (
+            "目前已關閉 Dry Run 模擬測試模式，但管理員尚未在後台設定大型語言模型 API Key，無法發送詳細分析請求。請至後台「系統總覽與設定」填入 API Key，或先開啟 Dry Run 模式。"
+            if current_user.role == 'admin' else
+            "系統目前暫時無法提供 AI 詳細分析，請聯繫管理員協助處理。"
+        )
+        return None, err_msg
+
+    try:
+        coaching_dict, in_tokens, out_tokens = _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=is_dry_run)
+        if not is_dry_run:
+            set_api_error_flag('gemini', '')
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        if e.code in (402, 403, 429):
+            set_api_error_flag('gemini', f"HTTP {e.code}: {err_body[:160]}")
+            db.commit()
+        err_msg = f"大型語言模型 API 呼叫失敗 ({e.code})：{err_body[:200] or str(e)}" if current_user.role == 'admin' else "系統目前暫時無法提供 AI 詳細分析，請聯繫管理員協助處理。"
+        return None, err_msg
+    except Exception as e:
+        err_msg = f"大型語言模型詳細分析失敗：{str(e)}" if current_user.role == 'admin' else "系統目前暫時無法提供 AI 詳細分析，請聯繫管理員協助處理。"
+        return None, err_msg
+
     total_tokens = in_tokens + out_tokens
     actual_credits = math.ceil(in_tokens * (settings['gemini_input_rate_per_1k'] / 1000.0) + out_tokens * (settings['gemini_output_rate_per_1k'] / 1000.0))
 
@@ -3754,6 +3778,7 @@ def admin_dashboard():
                IFNULL(u.credits_used_today, 0) AS credits_used_today,
                IFNULL(u.admin_note, '') AS admin_note,
                IFNULL(u.activation_code, '') AS activation_code,
+               IFNULL(u.access_group, 'class') AS access_group,
                IFNULL(u.created_at, '') AS created_at,
                IFNULL((SELECT SUM(l.credits_cost) FROM api_usage_logs l WHERE l.user_id = u.id AND l.is_dry_run = 0), 0) AS total_credits_consumed
         FROM users u
@@ -3778,6 +3803,7 @@ def admin_dashboard():
     interp_topics = []
     for t in interp_topics_raw:
         t_dict = dict(t)
+        t_dict['visibility'] = _normalize_visibility(t_dict.get('visibility'))
         cur.execute("""
             SELECT s.*, (SELECT COUNT(*) FROM interpreting_sentences sent WHERE sent.segment_id = s.id) AS sentence_count
             FROM interpreting_segments s
@@ -3796,6 +3822,7 @@ def admin_dashboard():
     shadow_topics = []
     for t in shadow_topics_raw:
         t_dict = dict(t)
+        t_dict['visibility'] = _normalize_visibility(t_dict.get('visibility'))
         cur.execute("""
             SELECT s.*, (SELECT COUNT(*) FROM shadowing_sentences sent WHERE sent.segment_id = s.id) AS sentence_count
             FROM shadowing_segments s
@@ -4390,6 +4417,7 @@ def admin_edit_topic(mode, topic_id):
     category = request.form.get('category', '').strip()
     direction = request.form.get('direction', 'ko-to-zh')
     author_name = request.form.get('author_name', '').strip()
+    visibility = _normalize_visibility(request.form.get('visibility', 'class'))
     try:
         question_no = max(0, int(request.form.get('question_no', '0') or '0'))
     except ValueError:
@@ -4398,9 +4426,15 @@ def admin_edit_topic(mode, topic_id):
     db = get_db()
     cur = db.cursor()
     if mode == 'interpreting':
-        cur.execute("UPDATE interpreting_topics SET title = ?, category = ?, direction = ?, question_no = ?, author_name = ? WHERE topic_id = ?", (title, category, direction, question_no, author_name, topic_id))
+        cur.execute(
+            "UPDATE interpreting_topics SET title = ?, category = ?, direction = ?, question_no = ?, author_name = ?, visibility = ? WHERE topic_id = ?",
+            (title, category, direction, question_no, author_name, visibility, topic_id),
+        )
     else:
-        cur.execute("UPDATE shadowing_topics SET title = ?, category = ?, question_no = ?, author_name = ? WHERE topic_id = ?", (title, category, question_no, author_name, topic_id))
+        cur.execute(
+            "UPDATE shadowing_topics SET title = ?, category = ?, question_no = ?, author_name = ?, visibility = ? WHERE topic_id = ?",
+            (title, category, question_no, author_name, visibility, topic_id),
+        )
     db.commit()
     flash(f'題組「{topic_id}」資訊已修改')
     return redirect(url_for('admin_dashboard') + f"#{active_tab}")
@@ -6320,6 +6354,12 @@ def update_settings():
     azure_billing_client_id = request.form.get('azure_billing_client_id', '').strip()
     azure_billing_client_secret = request.form.get('azure_billing_client_secret', '').strip()
     azure_billing_subscription_id = request.form.get('azure_billing_subscription_id', '').strip()
+
+    desktop_min_version = request.form.get('desktop_min_version', '').strip()
+    desktop_recommended_version = request.form.get('desktop_recommended_version', '').strip()
+    desktop_release_repo = request.form.get('desktop_release_repo', '').strip()
+    has_desktop_notice = 'desktop_notice' in request.form
+    desktop_notice = request.form.get('desktop_notice', '').strip()
     
     db = get_db()
     cur = db.cursor()
@@ -6350,6 +6390,14 @@ def update_settings():
     if azure_billing_client_secret:
         cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('azure_billing_client_secret', ?)", (_encrypt_setting_value(azure_billing_client_secret),))
     cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('azure_billing_subscription_id', ?)", (azure_billing_subscription_id,))
+    if desktop_min_version:
+        cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('desktop_min_version', ?)", (desktop_min_version,))
+    if desktop_recommended_version:
+        cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('desktop_recommended_version', ?)", (desktop_recommended_version,))
+    if desktop_release_repo:
+        cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('desktop_release_repo', ?)", (desktop_release_repo,))
+    if has_desktop_notice:
+        cur.execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('desktop_notice', ?)", (desktop_notice,))
     _OFFICIAL_BILLING_CACHE['ts'] = 0.0
     _OFFICIAL_BILLING_CACHE['data'] = None
     db.commit()
@@ -6414,27 +6462,236 @@ def admin_list_azure_tts_voices():
     except Exception as e:
         return jsonify({"success": False, "error": f"查詢 Azure 語音清單失敗：{e}"}), 500
 
+def _extract_zip_topic_bundle(raw_bytes, upload_base, submission_base):
+    """安全解析桌面版 .zip 教材分享包（防 ZipSlip、防炸彈、不寫入 submissions/）。"""
+    max_files = 500
+    max_single_bytes = 50 * 1024 * 1024
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes), 'r')
+    except zipfile.BadZipFile:
+        raise ValueError("無效的 .zip 教材包檔案")
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > max_files:
+            raise ValueError(f"教材包內檔案數量超過上限（最多 {max_files} 個）")
+
+        archive_map = {}
+        for info in infos:
+            fname = info.filename or ''
+            if '\x00' in fname or '\\' in fname or fname.startswith('/') or os.path.isabs(fname):
+                raise ValueError(f"拒絕不安全的壓縮檔路徑：{fname}")
+            parts = [p for p in fname.split('/') if p != '']
+            if any(p in ('..', '.') for p in parts):
+                raise ValueError(f"拒絕含路徑穿越的壓縮檔項目：{fname}")
+            if parts and parts[0].lower() == 'submissions':
+                raise ValueError(f"禁止寫入 submissions 目錄：{fname}")
+            if any(p.lower() == 'submissions' for p in parts):
+                raise ValueError(f"禁止寫入 submissions 子目錄：{fname}")
+            if info.file_size > max_single_bytes:
+                raise ValueError(f"壓縮檔單一檔案超過 50 MB 上限：{fname}")
+            if not info.is_dir():
+                archive_map[fname] = info
+
+        if 'bundle_manifest.json' not in archive_map:
+            raise ValueError("無效的 .zip 教材包：缺少 bundle_manifest.json")
+
+        manifest_info = archive_map['bundle_manifest.json']
+        with zf.open(manifest_info, 'r') as mf:
+            manifest_raw = mf.read(max_single_bytes + 1)
+        if len(manifest_raw) > max_single_bytes:
+            raise ValueError("bundle_manifest.json 超過大小上限")
+        try:
+            manifest = json.loads(manifest_raw.decode('utf-8'))
+        except Exception as e:
+            raise ValueError(f"bundle_manifest.json 解析失敗：{e}")
+        if not isinstance(manifest, dict):
+            raise ValueError("bundle_manifest.json 格式錯誤，需為 JSON 物件")
+
+        interp_raw = manifest.get('interpreting_topics')
+        shadow_raw = manifest.get('shadowing_topics')
+        if interp_raw is None:
+            interp_raw = []
+        if shadow_raw is None:
+            shadow_raw = []
+        if not isinstance(interp_raw, list) or not isinstance(shadow_raw, list):
+            raise ValueError("bundle_manifest.json 缺少有效的 interpreting_topics 或 shadowing_topics 陣列")
+
+        os.makedirs(upload_base, exist_ok=True)
+        upload_base_abs = os.path.abspath(upload_base)
+        sub_base_abs = os.path.abspath(submission_base)
+        extracted_cache = {}
+        extracted_phys_paths = []
+
+        def _safe_extract_audio(audio_file_ref):
+            ref = (audio_file_ref or '').strip()
+            if not ref:
+                return ''
+            if '/' in ref or '\\' in ref or '..' in ref or '\x00' in ref:
+                raise ValueError(f"非法的音檔檔名：{ref}")
+            arc_key = f"audio/{ref}"
+            if arc_key not in archive_map:
+                return ''
+            if ref in extracted_cache:
+                return extracted_cache[ref]
+
+            base, ext = os.path.splitext(ref)
+            ext_low = ext.lower()
+            if ext_low not in _ALLOWED_BUNDLE_AUDIO_EXTS:
+                raise ValueError(f"不支援的音檔副檔名：{ref}")
+            safe_base = "".join(ch if (ch.isalnum() or ch in ('_', '-')) else '_' for ch in base).strip('_')
+            if not safe_base or safe_base.lower() == 'submissions':
+                safe_base = f"bundle_{hashlib.sha256(ref.encode('utf-8')).hexdigest()[:8]}"
+            dest_name = f"{safe_base}{ext_low}"
+            dest_path = os.path.abspath(os.path.join(upload_base_abs, dest_name))
+            if not dest_path.startswith(upload_base_abs + os.sep) or dest_path.startswith(sub_base_abs + os.sep) or dest_path == sub_base_abs:
+                raise ValueError(f"音檔目標路徑不安全：{ref}")
+
+            info = archive_map[arc_key]
+            written = 0
+            tmp_dest = dest_path + f".tmp_{os.urandom(4).hex()}"
+            try:
+                with zf.open(info, 'r') as src, open(tmp_dest, 'wb') as dst:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_single_bytes:
+                            raise ValueError(f"解壓後音檔超過 50 MB 上限：{ref}")
+                        dst.write(chunk)
+                os.replace(tmp_dest, dest_path)
+            except Exception:
+                if os.path.exists(tmp_dest):
+                    try:
+                        os.remove(tmp_dest)
+                    except Exception:
+                        pass
+                raise
+
+            web_path = f"/static/uploads/{dest_name}"
+            extracted_cache[ref] = web_path
+            extracted_phys_paths.append(dest_path)
+            return web_path
+
+        try:
+            normalized_interp = []
+            for t in interp_raw:
+                t_copy = dict(t)
+                new_segs = []
+                for seg in (t.get('segments') or []):
+                    s_copy = dict(seg)
+                    af = (s_copy.get('audio_file') or '').strip()
+                    if not af:
+                        ap_raw = (s_copy.get('audio_path') or '').strip()
+                        if ap_raw:
+                            cand = os.path.basename(ap_raw.split('?', 1)[0])
+                            if f"audio/{cand}" in archive_map:
+                                af = cand
+                    if af:
+                        s_copy['audio_path'] = _safe_extract_audio(af)
+                    elif (s_copy.get('audio_path') or '').startswith('/uploads/'):
+                        s_copy['audio_path'] = ''
+                    new_segs.append(s_copy)
+                t_copy['segments'] = new_segs
+                normalized_interp.append(t_copy)
+
+            normalized_shadow = []
+            for t in shadow_raw:
+                t_copy = dict(t)
+                new_segs = []
+                for seg in (t.get('segments') or []):
+                    s_copy = dict(seg)
+                    ff = (s_copy.get('audio_file') or '').strip()
+                    if not ff:
+                        ap_raw = (s_copy.get('audio_path') or '').strip()
+                        if ap_raw:
+                            cand = os.path.basename(ap_raw.split('?', 1)[0])
+                            if f"audio/{cand}" in archive_map:
+                                ff = cand
+                    if ff:
+                        s_copy['audio_path'] = _safe_extract_audio(ff)
+                    elif (s_copy.get('audio_path') or '').startswith('/uploads/'):
+                        s_copy['audio_path'] = ''
+
+                    mf_name = (s_copy.get('male_audio_file') or '').strip()
+                    if not mf_name:
+                        mp_raw = (s_copy.get('male_audio_path') or '').strip()
+                        if mp_raw:
+                            cand = os.path.basename(mp_raw.split('?', 1)[0])
+                            if f"audio/{cand}" in archive_map:
+                                mf_name = cand
+                    if mf_name:
+                        s_copy['male_audio_path'] = _safe_extract_audio(mf_name)
+                    elif (s_copy.get('male_audio_path') or '').startswith('/uploads/'):
+                        s_copy['male_audio_path'] = ''
+
+                    new_segs.append(s_copy)
+                t_copy['segments'] = new_segs
+                normalized_shadow.append(t_copy)
+        except Exception:
+            for p in extracted_phys_paths:
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+            raise
+
+        return {
+            'interpreting_topics': normalized_interp,
+            'shadowing_topics': normalized_shadow,
+            'replace_topics': bool(manifest.get('replace_topics', False)),
+            'cleanup_orphaned_audio': bool(manifest.get('cleanup_orphaned_audio', False)),
+            'verify_files': True,
+        }
+
+
 @app.route('/admin/import_topic_bundle', methods=['POST'])
 @login_required
 @admin_required
 def admin_import_topic_bundle():
-    """管理員安全題庫同步端點：僅更新 6 張題庫表，絕對保留使用者帳號、設定與作答紀錄。"""
+    """管理員安全題庫同步端點：支援 sync_bundle.json 與桌面版 .zip 教材分享包，僅更新 6 張題庫表，絕對保留使用者帳號、設定與作答紀錄。"""
     is_form_upload = 'bundle_file' in request.files
+    wants_json = (
+        (not is_form_upload)
+        or (request.headers.get('X-Requested-With') == 'XMLHttpRequest')
+        or ('application/json' in (request.headers.get('Accept') or '').lower())
+    )
+    upload_base = os.path.abspath(app.config['UPLOAD_FOLDER'])
+    submission_base = os.path.abspath(app.config['SUBMISSION_FOLDER'])
+    is_zip_bundle = False
+
     if is_form_upload:
         bf = request.files.get('bundle_file')
         if not bf or not bf.filename:
-            flash('請選擇 sync_bundle.json 同步包檔案')
+            if wants_json:
+                return jsonify({"success": False, "error": "請選擇 .json 或 .zip 教材包檔案"}), 400
+            flash('請選擇 sync_bundle.json 或桌面版 .zip 教材包檔案')
             return redirect(url_for('admin_dashboard') + '#material-section')
-        try:
-            data = json.loads(bf.read().decode('utf-8'))
-        except Exception as e:
-            flash(f'JSON 解析失敗：{e}')
-            return redirect(url_for('admin_dashboard') + '#material-section')
+        raw_bytes = bf.read()
+        fname_low = (bf.filename or '').lower()
+        is_zip_bundle = fname_low.endswith('.zip') or raw_bytes[:4] == b'PK\x03\x04'
+        if is_zip_bundle:
+            try:
+                data = _extract_zip_topic_bundle(raw_bytes, upload_base, submission_base)
+            except ValueError as e:
+                return jsonify({"success": False, "error": str(e)}), 400
+            except Exception as e:
+                return jsonify({"success": False, "error": f"解析 .zip 教材包失敗：{e}"}), 400
+        else:
+            try:
+                data = json.loads(raw_bytes.decode('utf-8'))
+            except Exception as e:
+                if wants_json:
+                    return jsonify({"success": False, "error": f"JSON 解析失敗：{e}"}), 400
+                flash(f'JSON 解析失敗：{e}')
+                return redirect(url_for('admin_dashboard') + '#material-section')
     else:
         data = request.get_json(silent=True)
 
     def _err_resp(msg, code=400, extra=None):
-        if is_form_upload:
+        if is_form_upload and not wants_json and not is_zip_bundle:
             flash(msg)
             return redirect(url_for('admin_dashboard') + '#material-section')
         body = {"success": False, "error": msg}
@@ -6451,7 +6708,7 @@ def admin_import_topic_bundle():
         return _err_resp("缺少有效的 interpreting_topics 或 shadowing_topics 陣列")
 
     replace_topics = bool(data.get('replace_topics', False))
-    cleanup_orphaned_audio = bool(data.get('cleanup_orphaned_audio', True))
+    cleanup_orphaned_audio = bool(data.get('cleanup_orphaned_audio', not is_zip_bundle))
     verify_files = bool(data.get('verify_files', True))
     try:
         credits_deducted_ms = max(0.0, float(data.get('credits_deducted_ms', 0) or 0))
@@ -6459,7 +6716,6 @@ def admin_import_topic_bundle():
         credits_deducted_ms = 0.0
 
     # 預先檢查所有音檔路徑安全性與存在性
-    upload_base = os.path.abspath(app.config['UPLOAD_FOLDER'])
     referenced_paths = []
     for t in interp_topics:
         for seg in (t.get('segments') or []):
@@ -6475,12 +6731,12 @@ def admin_import_topic_bundle():
 
     missing_files = []
     for ap in referenced_paths:
-        if not ap.startswith('/static/uploads/') or '..' in ap or '\\' in ap:
+        if not ap.startswith('/static/uploads/') or ap.startswith('/static/uploads/submissions/') or '..' in ap or '\\' in ap:
             return _err_resp(f"非法的音檔路徑：{ap}")
         if verify_files:
             rel = ap[len('/static/uploads/'):]
             phys = os.path.abspath(os.path.join(upload_base, rel))
-            if not phys.startswith(upload_base) or not os.path.exists(phys):
+            if not phys.startswith(upload_base) or phys.startswith(submission_base) or not os.path.exists(phys):
                 missing_files.append(ap)
 
     if missing_files:
@@ -6499,12 +6755,27 @@ def admin_import_topic_bundle():
 
     db = get_db()
     cur = db.cursor()
-    # 確保舊版資料庫也具備 shadowing_topics.question_no 與 author_name 欄位
+    # 確保舊版資料庫也具備 question_no、author_name 與 visibility 欄位
+    interp_cols_chk = {r[1] for r in cur.execute("PRAGMA table_info(interpreting_topics)").fetchall()}
+    if 'visibility' not in interp_cols_chk:
+        cur.execute("ALTER TABLE interpreting_topics ADD COLUMN visibility TEXT DEFAULT 'class'")
     shadow_cols = {r[1] for r in cur.execute("PRAGMA table_info(shadowing_topics)").fetchall()}
     if 'question_no' not in shadow_cols:
         cur.execute("ALTER TABLE shadowing_topics ADD COLUMN question_no INTEGER DEFAULT 0")
     if 'author_name' not in shadow_cols:
         cur.execute("ALTER TABLE shadowing_topics ADD COLUMN author_name TEXT DEFAULT ''")
+    if 'visibility' not in shadow_cols:
+        cur.execute("ALTER TABLE shadowing_topics ADD COLUMN visibility TEXT DEFAULT 'class'")
+
+    existing_interp_vis = {
+        r[0]: _normalize_visibility(r[1])
+        for r in cur.execute("SELECT topic_id, visibility FROM interpreting_topics").fetchall()
+    }
+    existing_shadow_vis = {
+        r[0]: _normalize_visibility(r[1])
+        for r in cur.execute("SELECT topic_id, visibility FROM shadowing_topics").fetchall()
+    }
+
     protected_tables = [
         'users', 'activation_codes', 'system_settings',
         'interpreting_submissions', 'shadowing_submissions',
@@ -6544,9 +6815,11 @@ def admin_import_topic_bundle():
             if not replace_topics:
                 cur.execute("DELETE FROM interpreting_sentences WHERE segment_id IN (SELECT id FROM interpreting_segments WHERE topic_id = ?)", (tid,))
                 cur.execute("DELETE FROM interpreting_segments WHERE topic_id = ?", (tid,))
+            raw_vis = (t.get('visibility') or '').strip().lower()
+            vis = raw_vis if raw_vis in _VALID_TOPIC_VISIBILITIES else existing_interp_vis.get(tid, 'class')
             cur.execute("""
-                INSERT OR REPLACE INTO interpreting_topics (topic_id, title, category, direction, question_no, author_name)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO interpreting_topics (topic_id, title, category, direction, question_no, author_name, visibility)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (
                 tid,
                 (t.get('title') or tid).strip(),
@@ -6554,6 +6827,7 @@ def admin_import_topic_bundle():
                 (t.get('direction') or 'ko-to-zh').strip(),
                 int(t.get('question_no') or 0),
                 (t.get('author_name') or '').strip(),
+                vis,
             ))
             counts["interpreting_topics"] += 1
             for idx, seg in enumerate(t.get('segments') or [], start=1):
@@ -6590,15 +6864,18 @@ def admin_import_topic_bundle():
             if not replace_topics:
                 cur.execute("DELETE FROM shadowing_sentences WHERE segment_id IN (SELECT id FROM shadowing_segments WHERE topic_id = ?)", (tid,))
                 cur.execute("DELETE FROM shadowing_segments WHERE topic_id = ?", (tid,))
+            raw_vis = (t.get('visibility') or '').strip().lower()
+            vis = raw_vis if raw_vis in _VALID_TOPIC_VISIBILITIES else existing_shadow_vis.get(tid, 'class')
             cur.execute("""
-                INSERT OR REPLACE INTO shadowing_topics (topic_id, title, category, question_no, author_name)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO shadowing_topics (topic_id, title, category, question_no, author_name, visibility)
+                VALUES (?, ?, ?, ?, ?, ?)
             """, (
                 tid,
                 (t.get('title') or tid).strip(),
                 (t.get('category') or '一般教材').strip(),
                 int(t.get('question_no') or 0),
                 (t.get('author_name') or '').strip(),
+                vis,
             ))
             counts["shadowing_topics"] += 1
             for idx, seg in enumerate(t.get('segments') or [], start=1):
@@ -6672,7 +6949,7 @@ def admin_import_topic_bundle():
                     except Exception:
                         pass
 
-    if is_form_upload:
+    if is_form_upload and not wants_json:
         flash(
             f"安全題庫匯入完成！逐步口譯 {counts['interpreting_topics']} 題（{counts['interpreting_segments']} 段）、"
             f"影子跟讀 {counts['shadowing_topics']} 題（{counts['shadowing_segments']} 段）；"
@@ -6770,8 +7047,15 @@ def update_user_quota(user_id):
         is_unlimited = request.form.get('is_unlimited') == 'on'
         new_credit_limit = -1 if is_unlimited else int(request.form.get('credit_limit', 3000) or 3000)
         admin_note = request.form.get('admin_note', '').strip()
-        cur.execute("UPDATE users SET credit_limit = ?, admin_note = ? WHERE id = ?", (new_credit_limit, admin_note, user_id))
-        flash('已更新該使用者每日點數上限與管理員備註')
+        if 'access_group' in request.form:
+            access_group = _normalize_access_group(request.form.get('access_group', 'class'))
+            cur.execute(
+                "UPDATE users SET credit_limit = ?, admin_note = ?, access_group = ? WHERE id = ?",
+                (new_credit_limit, admin_note, access_group, user_id),
+            )
+        else:
+            cur.execute("UPDATE users SET credit_limit = ?, admin_note = ? WHERE id = ?", (new_credit_limit, admin_note, user_id))
+        flash('已更新該使用者每日點數上限、權限群組與管理員備註')
     elif action == 'reset_today':
         cur.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0 WHERE id = ?", (user_id,))
         flash('已將今日已用點數與透支歸零')
@@ -6858,6 +7142,7 @@ def add_user():
     is_unlimited = request.form.get('is_unlimited') == 'on'
     credit_limit = -1 if is_unlimited else int(request.form.get('credit_limit', 3000) or 3000)
     admin_note = request.form.get('admin_note', '').strip()
+    access_group = _normalize_access_group(request.form.get('access_group', 'class'))
     
     db = get_db()
     cur = db.cursor()
@@ -6874,9 +7159,9 @@ def add_user():
     hashed_pw = generate_password_hash(password)
     try:
         cur.execute("""
-            INSERT INTO users (username, password_hash, role, token_limit, tokens_used_today, ms_duration_limit, ms_duration_used_today, credit_limit, credits_used_today, last_reset_date, admin_note)
-            VALUES (?, ?, ?, 50000, 0, 600, 0, ?, 0, ?, ?)
-        """, (username, hashed_pw, role, credit_limit, datetime.date.today().isoformat(), admin_note))
+            INSERT INTO users (username, password_hash, role, token_limit, tokens_used_today, ms_duration_limit, ms_duration_used_today, credit_limit, credits_used_today, last_reset_date, admin_note, access_group)
+            VALUES (?, ?, ?, 50000, 0, 600, 0, ?, 0, ?, ?, ?)
+        """, (username, hashed_pw, role, credit_limit, datetime.date.today().isoformat(), admin_note, access_group))
         db.commit()
         flash(f'使用者「{username}」建立成功，預設密碼為：{password}')
     except sqlite3.IntegrityError:
@@ -6928,6 +7213,7 @@ def admin_add_activation_code():
     max_uses_raw = request.form.get('max_uses', '1').strip()
     is_unlimited = request.form.get('is_unlimited') == 'on'
     credit_limit_raw = request.form.get('credit_limit', '3000').strip()
+    access_group = _normalize_access_group(request.form.get('access_group', 'class'))
 
     try:
         max_uses = max(0, int(max_uses_raw))
@@ -6950,9 +7236,9 @@ def admin_add_activation_code():
 
     try:
         cur.execute("""
-            INSERT INTO activation_codes (code, label, max_uses, used_count, token_limit, ms_duration_limit, credit_limit, is_active)
-            VALUES (?, ?, ?, 0, 50000, 600, ?, 1)
-        """, (code, label, max_uses, credit_limit))
+            INSERT INTO activation_codes (code, label, max_uses, used_count, token_limit, ms_duration_limit, credit_limit, access_group, is_active)
+            VALUES (?, ?, ?, 0, 50000, 600, ?, ?, 1)
+        """, (code, label, max_uses, credit_limit, access_group))
         db.commit()
         flash(f'已建立開通碼「{code}」')
     except sqlite3.IntegrityError:
@@ -7103,10 +7389,16 @@ def init_db():
             cur.execute("ALTER TABLE users ADD COLUMN credit_limit INTEGER DEFAULT 3000")
         if 'credits_used_today' not in user_cols:
             cur.execute("ALTER TABLE users ADD COLUMN credits_used_today INTEGER DEFAULT 0")
+        if 'access_group' not in user_cols:
+            cur.execute("ALTER TABLE users ADD COLUMN access_group TEXT DEFAULT 'class'")
+        cur.execute("UPDATE users SET access_group = 'class' WHERE access_group IS NULL OR TRIM(access_group) = ''")
         cur.execute("PRAGMA table_info(activation_codes)")
         ac_cols = {row['name'] for row in cur.fetchall()}
         if 'credit_limit' not in ac_cols:
             cur.execute("ALTER TABLE activation_codes ADD COLUMN credit_limit INTEGER DEFAULT 3000")
+        if 'access_group' not in ac_cols:
+            cur.execute("ALTER TABLE activation_codes ADD COLUMN access_group TEXT DEFAULT 'class'")
+        cur.execute("UPDATE activation_codes SET access_group = 'class' WHERE access_group IS NULL OR TRIM(access_group) = ''")
         cur.execute("PRAGMA table_info(api_usage_logs)")
         log_cols = {row['name'] for row in cur.fetchall()}
         if 'credits_cost' not in log_cols:
@@ -7117,12 +7409,18 @@ def init_db():
             cur.execute("ALTER TABLE interpreting_topics ADD COLUMN question_no INTEGER DEFAULT 0")
         if 'author_name' not in interp_cols:
             cur.execute("ALTER TABLE interpreting_topics ADD COLUMN author_name TEXT DEFAULT ''")
+        if 'visibility' not in interp_cols:
+            cur.execute("ALTER TABLE interpreting_topics ADD COLUMN visibility TEXT DEFAULT 'class'")
+        cur.execute("UPDATE interpreting_topics SET visibility = 'class' WHERE visibility IS NULL OR TRIM(visibility) = ''")
         cur.execute("PRAGMA table_info(shadowing_topics)")
         shadow_topic_cols = {row['name'] for row in cur.fetchall()}
         if 'question_no' not in shadow_topic_cols:
             cur.execute("ALTER TABLE shadowing_topics ADD COLUMN question_no INTEGER DEFAULT 0")
         if 'author_name' not in shadow_topic_cols:
             cur.execute("ALTER TABLE shadowing_topics ADD COLUMN author_name TEXT DEFAULT ''")
+        if 'visibility' not in shadow_topic_cols:
+            cur.execute("ALTER TABLE shadowing_topics ADD COLUMN visibility TEXT DEFAULT 'class'")
+        cur.execute("UPDATE shadowing_topics SET visibility = 'class' WHERE visibility IS NULL OR TRIM(visibility) = ''")
         # 自動清理舊版已匯入之影子跟讀考題標題（將開頭 #NN 與結尾（姓名）拆回獨立欄位）
         cur.execute("SELECT topic_id, title, question_no, author_name FROM shadowing_topics WHERE topic_id LIKE 'shadow_exam_%'")
         for st in cur.fetchall():
@@ -7227,14 +7525,18 @@ def init_db():
             'gemini_balance_usd': '10.00',
             'gemini_alert_usd': '2.00',
             'ms_balance_usd': '10.00',
-            'ms_alert_usd': '2.00'
+            'ms_alert_usd': '2.00',
+            'desktop_min_version': '1.0.0',
+            'desktop_recommended_version': '1.1.0',
+            'desktop_release_repo': 'raystseng/hanyeok-studio-releases',
+            'desktop_notice': '',
         }
         for k, v in default_settings.items():
             cur.execute('INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, ?)', (k, v))
         db.commit()
 
 
-# ==================== 桌面版（韓譯札記）帳密登入與共用額度代理 API ====================
+# ==================== 桌面版（韓譯札記）帳密登入、共用額度代理、題庫訂閱與紀錄封存 API ====================
 
 def _desktop_token_serializer():
     from itsdangerous import URLSafeTimedSerializer
@@ -7242,7 +7544,6 @@ def _desktop_token_serializer():
 
 
 def _issue_desktop_token(user_row):
-    import hashlib
     pwd_hash = (user_row['password_hash'] or '') if 'password_hash' in user_row.keys() else ''
     pwd_sig = hashlib.sha256(pwd_hash.encode('utf-8')).hexdigest()[:16]
     return _desktop_token_serializer().dumps({'uid': int(user_row['id']), 'ps': pwd_sig})
@@ -7253,10 +7554,12 @@ def _format_desktop_user(user_row):
     credit_limit = int(user_row['credit_limit']) if 'credit_limit' in keys and user_row['credit_limit'] is not None else 3000
     credits_used = int(user_row['credits_used_today']) if 'credits_used_today' in keys and user_row['credits_used_today'] is not None else 0
     remaining = -1 if credit_limit < 0 else (credit_limit - credits_used)
+    access_group = _normalize_access_group(user_row['access_group'] if 'access_group' in keys else 'class')
     return {
         'id': int(user_row['id']),
         'username': user_row['username'],
         'role': user_row['role'],
+        'access_group': access_group,
         'credit_limit': credit_limit,
         'credits_used_today': credits_used,
         'remaining_credits': remaining,
@@ -7264,88 +7567,324 @@ def _format_desktop_user(user_row):
 
 
 def _authenticate_desktop_token():
-    import hashlib
     from itsdangerous import BadSignature, SignatureExpired
     token = (request.headers.get('X-Desktop-Token') or '').strip()
     if not token:
-        return None, (jsonify({'status': 'error', 'error': '缺少登入憑證（X-Desktop-Token）'}), 401)
+        return None, (jsonify({'status': 'error', 'success': False, 'error': '缺少登入憑證（X-Desktop-Token）'}), 401)
     try:
         payload = _desktop_token_serializer().loads(token, max_age=30 * 86400)
     except SignatureExpired:
-        return None, (jsonify({'status': 'error', 'error': '登入憑證已過期，請重新登入'}), 401)
+        return None, (jsonify({'status': 'error', 'success': False, 'error': '登入憑證已過期，請重新登入'}), 401)
     except BadSignature:
-        return None, (jsonify({'status': 'error', 'error': '無效的登入憑證'}), 401)
+        return None, (jsonify({'status': 'error', 'success': False, 'error': '無效的登入憑證'}), 401)
     uid = payload.get('uid')
     ps = payload.get('ps')
     db = get_db()
     u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     if not u:
-        return None, (jsonify({'status': 'error', 'error': '找不到對應帳號'}), 401)
+        return None, (jsonify({'status': 'error', 'success': False, 'error': '找不到對應帳號'}), 401)
     pwd_hash = (u['password_hash'] or '')
     expected_ps = hashlib.sha256(pwd_hash.encode('utf-8')).hexdigest()[:16]
     if ps != expected_ps:
-        return None, (jsonify({'status': 'error', 'error': '密碼已變更，請重新登入'}), 401)
+        return None, (jsonify({'status': 'error', 'success': False, 'error': '密碼已變更，請重新登入'}), 401)
     check_and_refresh_user_quota(uid)
     u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     return _format_desktop_user(u), None
 
 
-def _deduct_desktop_credits(uid, credits_cost, service_name=None, action_type=None, cost_units=0):
+def _authenticate_desktop_token_optional():
+    """可選驗證桌面 Token：未帶標頭回傳 (None, None)；有帶但無效／過期回傳 401，絕不靜默降級。"""
+    token = (request.headers.get('X-Desktop-Token') or '').strip()
+    if not token:
+        return None, None
+    return _authenticate_desktop_token()
+
+
+def _allowed_visibilities_for_user(user_info):
+    if not user_info:
+        return {'public'}
+    if (user_info.get('role') or '').lower() == 'admin':
+        return {'public', 'class', 'admin'}
+    if _normalize_access_group(user_info.get('access_group')) == 'class':
+        return {'public', 'class'}
+    return {'public'}
+
+
+def _check_desktop_proxy_guard(user_info, action_key):
+    """桌面版 AI 代理端點統一防護：單帳號每分鐘頻率限制（429）與今日共用額度檢查（402）。"""
+    rl_key = f"desktop_proxy:{action_key}:{user_info['id']}"
+    if _is_rate_limited(rl_key, max_hits=DESKTOP_PROXY_RATE_MAX_HITS, window_sec=DESKTOP_PROXY_RATE_WINDOW_SEC):
+        return jsonify({'status': 'error', 'success': False, 'error': '短時間內呼叫次數過多，請稍候 1 分鐘後再試'}), 429
+    if user_info['credit_limit'] >= 0 and user_info['remaining_credits'] <= 0:
+        return jsonify({'status': 'error', 'success': False, 'error': '今日共用額度已用完，請明日再試或改用自備 API 金鑰'}), 402
+    _record_rate_limit_hit(rl_key, window_sec=DESKTOP_PROXY_RATE_WINDOW_SEC)
+    return None
+
+
+def _save_uploaded_audio_limited(file_storage, dst_path, max_bytes=DESKTOP_MAX_AUDIO_BYTES):
+    total = 0
+    with open(dst_path, 'wb') as out:
+        while True:
+            chunk = file_storage.stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return total, True
+            out.write(chunk)
+    return total, False
+
+
+def _validate_desktop_audio_file(tmp_path, max_sec):
+    size = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+    if size > DESKTOP_MAX_AUDIO_BYTES:
+        return None, (
+            jsonify({'status': 'error', 'success': False, 'error': f'音檔大小超過上限（最大 {DESKTOP_MAX_AUDIO_BYTES // (1024 * 1024)} MB）'}),
+            413,
+        )
+    if size < 1024:
+        return None, (
+            jsonify({'status': 'error', 'success': False, 'error': '錄音音訊過短或收音無效，請重新錄製'}),
+            400,
+        )
+    dur_sec = _get_audio_duration_sec(tmp_path, size)
+    if max_sec and dur_sec > float(max_sec):
+        return None, (
+            jsonify({'status': 'error', 'success': False, 'error': f'錄音時長（{round(dur_sec, 1)} 秒）超過單次上限（{int(max_sec)} 秒）'}),
+            400,
+        )
+    return {'size_bytes': size, 'duration_sec': dur_sec}, None
+
+
+def _deduct_desktop_credits(uid, credits_cost, service_name=None, action_type=None, cost_units=0, is_dry_run=0):
     db = get_db()
-    cost = max(0, int(round(credits_cost or 0)))
+    dry = 1 if is_dry_run else 0
+    cost = 0 if dry else max(0, int(round(credits_cost or 0)))
     units = max(0, int(round(cost_units or 0)))
-    if service_name == 'gemini':
-        db.execute(
-            "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ?, tokens_used_today = COALESCE(tokens_used_today, 0) + ? WHERE id = ?",
-            (cost, units, uid),
-        )
-    elif service_name == 'microsoft_speech':
-        db.execute(
-            "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ?, ms_duration_used_today = COALESCE(ms_duration_used_today, 0) + ? WHERE id = ?",
-            (cost, units, uid),
-        )
-    else:
-        db.execute(
-            "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ? WHERE id = ?",
-            (cost, uid),
-        )
+    if not dry:
+        if service_name == 'gemini':
+            db.execute(
+                "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ?, tokens_used_today = COALESCE(tokens_used_today, 0) + ? WHERE id = ?",
+                (cost, units, uid),
+            )
+        elif service_name == 'microsoft_speech':
+            db.execute(
+                "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ?, ms_duration_used_today = COALESCE(ms_duration_used_today, 0) + ? WHERE id = ?",
+                (cost, units, uid),
+            )
+        else:
+            db.execute(
+                "UPDATE users SET credits_used_today = COALESCE(credits_used_today, 0) + ? WHERE id = ?",
+                (cost, uid),
+            )
     if service_name in ('gemini', 'microsoft_speech'):
-        if cost > 0:
+        if not dry and cost > 0:
             deduct_system_balance(service_name, cost)
         db.execute(
             """
             INSERT INTO api_usage_logs (user_id, service_name, action_type, cost_units, credits_cost, status, is_dry_run)
-            VALUES (?, ?, ?, ?, ?, 'success', 0)
+            VALUES (?, ?, ?, ?, ?, 'success', ?)
             """,
-            (uid, service_name, action_type or f"desktop_{service_name}", units, cost),
+            (uid, service_name, action_type or f"desktop_{service_name}", units, cost, dry),
         )
-        set_api_error_flag(service_name, '')
+        if not dry:
+            set_api_error_flag(service_name, '')
     db.commit()
     u = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     return _format_desktop_user(u)
 
 
+def _compute_topic_version_hash(mode, topic_meta, segments):
+    """計算題組內容的確定性雜湊，供桌面端增量比對更新。"""
+    canonical = {
+        'mode': mode,
+        'topic_id': topic_meta.get('topic_id', ''),
+        'title': topic_meta.get('title', ''),
+        'category': topic_meta.get('category', ''),
+        'direction': topic_meta.get('direction', ''),
+        'question_no': int(topic_meta.get('question_no') or 0),
+        'visibility': topic_meta.get('visibility', 'class'),
+        'segments': segments,
+    }
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+
+
+def _build_desktop_topic_payload(cur, mode, topic_row):
+    """組裝對外公開的題組結構（嚴格排除 author_name，附受控媒體下載路徑與 version_hash）。"""
+    tid = topic_row['topic_id']
+    t_keys = topic_row.keys()
+    vis = _normalize_visibility(topic_row['visibility'] if 'visibility' in t_keys else 'class')
+    quoted_tid = urllib.parse.quote(tid, safe='')
+
+    if mode == 'interpreting':
+        meta = {
+            'topic_id': tid,
+            'title': topic_row['title'] or tid,
+            'category': topic_row['category'] or '一般教材',
+            'direction': (topic_row['direction'] or 'ko-to-zh').strip(),
+            'question_no': int(topic_row['question_no'] or 0) if 'question_no' in t_keys else 0,
+            'visibility': vis,
+            'created_at': str(topic_row['created_at'] or '') if 'created_at' in t_keys else '',
+        }
+        seg_rows = cur.execute(
+            """
+            SELECT id, segment_index, segment_title, audio_path, full_target_text
+            FROM interpreting_segments
+            WHERE topic_id = ?
+            ORDER BY segment_index ASC, id ASC
+            """,
+            (tid,),
+        ).fetchall()
+        segments = []
+        sentence_count = 0
+        for s in seg_rows:
+            audio_file = os.path.basename((s['audio_path'] or '').strip().split('?', 1)[0])
+            audio_url = (
+                f"/api/desktop/media/topic/interpreting/{quoted_tid}/{urllib.parse.quote(audio_file, safe='')}"
+                if audio_file else ''
+            )
+            sent_rows = cur.execute(
+                """
+                SELECT order_index, start_time, end_time, source_text, target_text
+                FROM interpreting_sentences
+                WHERE segment_id = ?
+                ORDER BY order_index ASC, id ASC
+                """,
+                (s['id'],),
+            ).fetchall()
+            sentences = [
+                {
+                    'order_index': int(sr['order_index'] or 0),
+                    'start_time': float(sr['start_time'] or 0.0),
+                    'end_time': float(sr['end_time'] or 0.0),
+                    'source_text': sr['source_text'] or '',
+                    'target_text': sr['target_text'] or '',
+                }
+                for sr in sent_rows
+            ]
+            sentence_count += len(sentences)
+            segments.append({
+                'segment_index': int(s['segment_index'] or 0),
+                'segment_title': s['segment_title'] or '',
+                'audio_file': audio_file,
+                'audio_download_url': audio_url,
+                'full_target_text': s['full_target_text'] or '',
+                'sentences': sentences,
+            })
+    else:
+        meta = {
+            'topic_id': tid,
+            'title': topic_row['title'] or tid,
+            'category': topic_row['category'] or '一般教材',
+            'direction': 'shadowing',
+            'question_no': int(topic_row['question_no'] or 0) if 'question_no' in t_keys else 0,
+            'visibility': vis,
+            'created_at': str(topic_row['created_at'] or '') if 'created_at' in t_keys else '',
+        }
+        seg_rows = cur.execute(
+            """
+            SELECT id, segment_index, segment_title, audio_path, male_audio_path,
+                   word_timings, male_word_timings, male_sentence_timings
+            FROM shadowing_segments
+            WHERE topic_id = ?
+            ORDER BY segment_index ASC, id ASC
+            """,
+            (tid,),
+        ).fetchall()
+        segments = []
+        sentence_count = 0
+        for s in seg_rows:
+            f_file = os.path.basename((s['audio_path'] or '').strip().split('?', 1)[0])
+            m_file = os.path.basename((s['male_audio_path'] or '').strip().split('?', 1)[0])
+            f_url = (
+                f"/api/desktop/media/topic/shadowing/{quoted_tid}/{urllib.parse.quote(f_file, safe='')}"
+                if f_file else ''
+            )
+            m_url = (
+                f"/api/desktop/media/topic/shadowing/{quoted_tid}/{urllib.parse.quote(m_file, safe='')}"
+                if m_file else ''
+            )
+            sent_rows = cur.execute(
+                """
+                SELECT order_index, start_time, end_time, source_text
+                FROM shadowing_sentences
+                WHERE segment_id = ?
+                ORDER BY order_index ASC, start_time ASC, id ASC
+                """,
+                (s['id'],),
+            ).fetchall()
+            sentences = [
+                {
+                    'order_index': int(sr['order_index'] or 0),
+                    'start_time': float(sr['start_time'] or 0.0),
+                    'end_time': float(sr['end_time'] or 0.0),
+                    'source_text': sr['source_text'] or '',
+                }
+                for sr in sent_rows
+            ]
+            sentence_count += len(sentences)
+            segments.append({
+                'segment_index': int(s['segment_index'] or 0),
+                'segment_title': s['segment_title'] or '',
+                'audio_file': f_file,
+                'audio_download_url': f_url,
+                'male_audio_file': m_file,
+                'male_audio_download_url': m_url,
+                'word_timings': s['word_timings'] or '',
+                'male_word_timings': s['male_word_timings'] or '',
+                'male_sentence_timings': s['male_sentence_timings'] or '',
+                'sentences': sentences,
+            })
+
+    version_hash = _compute_topic_version_hash(mode, meta, segments)
+    summary = {
+        **meta,
+        'segment_count': len(segments),
+        'sentence_count': sentence_count,
+        'version_hash': version_hash,
+    }
+    full_payload = {
+        **summary,
+        'segments': segments,
+    }
+    return summary, full_payload
+
+
+@app.route('/api/desktop/version', methods=['GET'])
+def api_desktop_version():
+    settings = get_system_settings()
+    return jsonify({
+        'status': 'ok',
+        'min_supported_version': settings['desktop_min_version'],
+        'recommended_version': settings['desktop_recommended_version'],
+        'release_repo': settings['desktop_release_repo'],
+        'notice': settings['desktop_notice'],
+        'server_app_version': APP_VERSION,
+    })
+
+
 @app.route('/api/desktop/login', methods=['POST'])
 def api_desktop_login():
-    client_ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+    client_ip = _get_client_ip()
     rl_key = f"desktop_login:{client_ip}"
     if _is_rate_limited(rl_key, max_hits=10, window_sec=300):
-        return jsonify({'status': 'error', 'error': '嘗試登入失敗次數過多，請稍候 5 分鐘後再試'}), 429
+        return jsonify({'status': 'error', 'success': False, 'error': '嘗試登入失敗次數過多，請稍候 5 分鐘後再試'}), 429
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
     password = (data.get('password') or '').strip()
     if not username or not password:
-        return jsonify({'status': 'error', 'error': '請輸入帳號與密碼'}), 400
+        return jsonify({'status': 'error', 'success': False, 'error': '請輸入帳號與密碼'}), 400
     db = get_db()
     u = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
     if not u or not check_password_hash(u['password_hash'], password):
         _record_rate_limit_hit(rl_key, window_sec=300)
-        return jsonify({'status': 'error', 'error': '帳號或密碼錯誤'}), 401
+        return jsonify({'status': 'error', 'success': False, 'error': '帳號或密碼錯誤'}), 401
     _clear_rate_limit(rl_key)
     check_and_refresh_user_quota(u['id'])
     u = db.execute("SELECT * FROM users WHERE id = ?", (u['id'],)).fetchone()
     token = _issue_desktop_token(u)
-    return jsonify({'status': 'ok', 'token': token, 'user': _format_desktop_user(u)})
+    return jsonify({'status': 'ok', 'success': True, 'token': token, 'user': _format_desktop_user(u)})
 
 
 @app.route('/api/desktop/me', methods=['GET'])
@@ -7353,7 +7892,7 @@ def api_desktop_me():
     user_info, err = _authenticate_desktop_token()
     if err:
         return err
-    return jsonify({'status': 'ok', 'user': user_info})
+    return jsonify({'status': 'ok', 'success': True, 'user': user_info})
 
 
 @app.route('/api/desktop/proxy_interpreting', methods=['POST'])
@@ -7361,58 +7900,77 @@ def api_desktop_proxy_interpreting():
     user_info, err = _authenticate_desktop_token()
     if err:
         return err
-    if user_info['credit_limit'] >= 0 and user_info['remaining_credits'] <= 0:
-        return jsonify({'status': 'error', 'error': '今日共用額度已用完，請明日再試或改用自備 API 金鑰'}), 402
+    guard_err = _check_desktop_proxy_guard(user_info, 'interpreting')
+    if guard_err:
+        return guard_err
     audio_file = request.files.get('audio')
     if not audio_file:
-        return jsonify({'status': 'error', 'error': '未收到錄音檔'}), 400
+        return jsonify({'status': 'error', 'success': False, 'error': '未收到錄音檔'}), 400
     direction = (request.form.get('direction') or 'ko-to-zh').strip()
     source_text = (request.form.get('source_text') or '').strip()
     target_text = (request.form.get('target_text') or '').strip()
     settings = get_system_settings()
+    is_dry_run = 1 if settings['dry_run_mode'] else 0
     gemini_key = (settings.get('gemini_api_key') or '').strip()
-    if not gemini_key:
-        return jsonify({'status': 'error', 'error': '線上版尚未設定 Gemini API Key'}), 503
+    if not is_dry_run and not gemini_key:
+        return jsonify({'status': 'error', 'success': False, 'error': '線上版尚未設定 Gemini API Key'}), 503
+
     fd, tmp_wav = tempfile.mkstemp(suffix='.wav')
     os.close(fd)
     try:
-        audio_file.save(tmp_wav)
-        mime_type, b64_audio = prepare_gemini_audio_part(tmp_wav)
-        prompt = (
-            f"你是專業韓中口譯評審老師。口譯方向：{direction}。\n"
-            f"請先忠實聽寫學生錄音內容，再與原文與參考譯文比較，給出評分與具體改善建議。\n"
-            f"原文：\n{source_text}\n\n參考譯文：\n{target_text}\n\n"
-            f"請以純 JSON 回覆："
-            f'{{"transcript": "聽寫文字", "score": 85, "overall_comment": "總評", '
-            f'"strengths": ["優點1"], "improvements": ["待改進1"], "suggested_translation": "示範口譯"}}'
+        _, exceeded = _save_uploaded_audio_limited(audio_file, tmp_wav, DESKTOP_MAX_AUDIO_BYTES)
+        if exceeded:
+            return jsonify({'status': 'error', 'success': False, 'error': f'音檔大小超過上限（最大 {DESKTOP_MAX_AUDIO_BYTES // (1024 * 1024)} MB）'}), 413
+        audio_meta, val_err = _validate_desktop_audio_file(tmp_wav, settings['audio_max_duration_sec'])
+        if val_err:
+            return val_err
+
+        estimated_tokens = int(audio_meta['duration_sec'] * 32) + 600
+        ai_res, in_tok, out_tok = _grade_interpreting_two_stage(
+            tmp_wav,
+            direction,
+            source_text,
+            target_text,
+            settings,
+            is_dry_run=is_dry_run,
+            estimated_tokens=estimated_tokens,
         )
-        payload = {
-            'contents': [{'parts': [{'inline_data': {'mime_type': mime_type, 'data': b64_audio}}, {'text': prompt}]}],
-            'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 4096, 'responseMimeType': 'application/json'},
-        }
-        resp_json = call_gemini_generate_content(gemini_key, payload, timeout=75, preferred_model=settings.get('gemini_model') or 'gemini-3.8-flash')
-        ai_res = extract_gemini_json(resp_json)
-        usage = resp_json.get('usageMetadata') or {}
-        in_tok = int(usage.get('promptTokenCount') or 0)
-        out_tok = int(usage.get('candidatesTokenCount') or 0)
         total_tok = in_tok + out_tok
-        in_rate = float(settings.get('gemini_input_rate_per_1k') or 75)
-        out_rate = float(settings.get('gemini_output_rate_per_1k') or 375)
-        credits_cost = max(1, int(round((in_tok / 1000.0) * in_rate + (out_tok / 1000.0) * out_rate)))
+        actual_credits = max(
+            1,
+            math.ceil(
+                (in_tok / 1000.0) * settings['gemini_input_rate_per_1k']
+                + (out_tok / 1000.0) * settings['gemini_output_rate_per_1k']
+            ),
+        )
+        charged_credits = 0 if is_dry_run else actual_credits
         updated_user = _deduct_desktop_credits(
             user_info['id'],
-            credits_cost,
+            charged_credits,
             service_name='gemini',
             action_type='desktop_interpreting',
             cost_units=total_tok,
+            is_dry_run=is_dry_run,
         )
-        score = float(ai_res.get('score') or 0)
+        score = ai_res.get('translation_score', 0)
+        norm_dir = 'zh-to-ko' if direction.lower() == 'zh-to-ko' else 'ko-to-zh'
+        compat_fb = {
+            **ai_res,
+            'transcript': ai_res.get('spoken_transcript', ''),
+            'score': score,
+            'overall_comment': ai_res.get('omission_error', ''),
+            'suggested_translation': ai_res.get('polished_text', ''),
+        }
         return jsonify({
             'status': 'success',
+            'success': True,
+            'dry_run': bool(is_dry_run),
+            'direction': norm_dir,
             'score': score,
             'translation_score': score,
-            'feedback': ai_res,
-            'credits_cost': credits_cost,
+            'data': ai_res,
+            'feedback': compat_fb,
+            'credits_cost': charged_credits,
             'remaining_credits': updated_user['remaining_credits'],
             'credits_used_today': updated_user['credits_used_today'],
             'credit_limit': updated_user['credit_limit'],
@@ -7422,9 +7980,9 @@ def api_desktop_proxy_interpreting():
         if e.code in (402, 403, 429):
             set_api_error_flag('gemini', f"HTTP {e.code}: {err_body[:160]}")
             get_db().commit()
-        return jsonify({'status': 'error', 'error': f'雲端 AI 口譯評分失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端 AI 口譯評分失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
     except Exception as e:
-        return jsonify({'status': 'error', 'error': f'雲端 AI 口譯評分失敗：{e}'}), 500
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端 AI 口譯評分失敗：{e}'}), 500
     finally:
         if os.path.exists(tmp_wav):
             try:
@@ -7438,70 +7996,107 @@ def api_desktop_proxy_shadowing():
     user_info, err = _authenticate_desktop_token()
     if err:
         return err
-    if user_info['credit_limit'] >= 0 and user_info['remaining_credits'] <= 0:
-        return jsonify({'status': 'error', 'error': '今日共用額度已用完，請明日再試或改用自備 API 金鑰'}), 402
+    guard_err = _check_desktop_proxy_guard(user_info, 'shadowing')
+    if guard_err:
+        return guard_err
     audio_file = request.files.get('audio')
     if not audio_file:
-        return jsonify({'status': 'error', 'error': '未收到錄音檔'}), 400
+        return jsonify({'status': 'error', 'success': False, 'error': '未收到錄音檔'}), 400
     reference_text = (request.form.get('reference_text') or '').strip()
+    analysis_mode = (request.form.get('analysis_mode') or 'simple').strip().lower()
+    sentences_raw = (request.form.get('sentences') or '').strip()
     settings = get_system_settings()
+    is_dry_run = 1 if settings['dry_run_mode'] else 0
     ms_key = (settings.get('ms_speech_key') or '').strip()
     ms_region = (settings.get('ms_speech_region') or 'koreacentral').strip() or 'koreacentral'
-    if not ms_key:
-        return jsonify({'status': 'error', 'error': '線上版尚未設定 Azure Speech Key'}), 503
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    if not is_dry_run and not ms_key:
+        return jsonify({'status': 'error', 'success': False, 'error': '線上版尚未設定 Azure Speech Key'}), 503
+    if analysis_mode == 'detailed' and not is_dry_run and not gemini_key:
+        return jsonify({'status': 'error', 'success': False, 'error': '線上版尚未設定 Gemini API Key，無法執行深度講評'}), 503
+
+    assess_sentences = []
+    if sentences_raw:
+        try:
+            parsed_sents = json.loads(sentences_raw)
+            if isinstance(parsed_sents, list):
+                for item in parsed_sents:
+                    txt = item.get('source_text', '') if isinstance(item, dict) else str(item or '')
+                    cleaned = _strip_cjk_annotations_for_korean(txt)
+                    if cleaned:
+                        assess_sentences.append({'source_text': cleaned})
+        except Exception:
+            assess_sentences = []
+    clean_ref = _strip_cjk_annotations_for_korean(reference_text)
+    if not assess_sentences and clean_ref:
+        assess_sentences = [{'source_text': s} for s in _split_korean_sentences(clean_ref) if s.strip()]
+
     fd, tmp_wav = tempfile.mkstemp(suffix='.wav')
     os.close(fd)
-    fd16, tmp_16k = tempfile.mkstemp(suffix='.wav')
-    os.close(fd16)
+    active_service = 'microsoft_speech'
     try:
-        audio_file.save(tmp_wav)
-        ffmpeg_bin = _get_ffmpeg_bin()
-        if ffmpeg_bin:
-            subprocess.run([ffmpeg_bin, '-y', '-i', tmp_wav, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', tmp_16k], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            eval_path = tmp_16k if os.path.getsize(tmp_16k) > 100 else tmp_wav
+        _, exceeded = _save_uploaded_audio_limited(audio_file, tmp_wav, DESKTOP_MAX_AUDIO_BYTES)
+        if exceeded:
+            return jsonify({'status': 'error', 'success': False, 'error': f'音檔大小超過上限（最大 {DESKTOP_MAX_AUDIO_BYTES // (1024 * 1024)} MB）'}), 413
+        audio_meta, val_err = _validate_desktop_audio_file(tmp_wav, settings['ms_max_audio_sec'])
+        if val_err:
+            return val_err
+
+        if is_dry_run:
+            mock_file_path = os.path.join(app.root_path, 'mock_azure_speech_response.json')
+            if os.path.exists(mock_file_path):
+                with open(mock_file_path, 'r', encoding='utf-8') as mf:
+                    mock_resp = json.load(mf)
+            else:
+                mock_resp = {}
+            eval_data = parse_azure_speech_assessment(mock_resp)
         else:
-            eval_path = tmp_wav
-        with open(eval_path, 'rb') as wf:
-            wav_bytes = wf.read()
-        dur_sec = max(1.0, len(wav_bytes) / 32000.0)
-        pron_cfg = {
-            'ReferenceText': reference_text,
-            'GradingSystem': 'HundredMark',
-            'Granularity': 'Phoneme',
-            'Dimension': 'Comprehensive',
-            'EnableMiscue': True,
-            'EnableProsodyAssessment': True,
-        }
-        pron_hdr = base64.b64encode(json.dumps(pron_cfg, ensure_ascii=False).encode('utf-8')).decode('ascii')
-        url = f"https://{ms_region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=ko-KR&format=detailed"
-        req = urllib.request.Request(
-            url,
-            data=wav_bytes,
-            headers={
-                'Ocp-Apim-Subscription-Key': ms_key,
-                'Content-Type': 'audio/wav; codecs=audio/pcm; samplerate=16000',
-                'Accept': 'application/json',
-                'Pronunciation-Assessment': pron_hdr,
-            },
-            method='POST',
-        )
-        with urllib.request.urlopen(req, context=SSL_CONTEXT, timeout=90) as resp:
-            resp_json = json.loads(resp.read().decode('utf-8'))
-        parsed = parse_azure_speech_assessment(resp_json)
-        ms_rate = float(settings.get('ms_rate_per_sec') or 36.11)
-        credits_cost = max(1, int(round(dur_sec * ms_rate)))
-        dur_sec_int = max(1, int(round(dur_sec)))
+            eval_data = _evaluate_shadowing_adaptive(ms_region, ms_key, tmp_wav, assess_sentences, clean_ref)
+
+        dur_sec_int = max(1, int(round(audio_meta['duration_sec'] or 1.0)))
+        ms_credits = max(1, math.ceil(dur_sec_int * settings['ms_rate_per_sec']))
+        charged_ms = 0 if is_dry_run else ms_credits
         updated_user = _deduct_desktop_credits(
             user_info['id'],
-            credits_cost,
+            charged_ms,
             service_name='microsoft_speech',
             action_type='desktop_shadowing',
             cost_units=dur_sec_int,
+            is_dry_run=is_dry_run,
         )
+
+        charged_coach = 0
+        if analysis_mode == 'detailed':
+            active_service = 'gemini'
+            coaching_dict, in_tok, out_tok = _run_shadowing_gemini_coach_core(
+                eval_data, reference_text, settings, is_dry_run=is_dry_run
+            )
+            coach_actual = max(
+                1,
+                math.ceil(
+                    (in_tok / 1000.0) * settings['gemini_input_rate_per_1k']
+                    + (out_tok / 1000.0) * settings['gemini_output_rate_per_1k']
+                ),
+            )
+            charged_coach = 0 if is_dry_run else coach_actual
+            updated_user = _deduct_desktop_credits(
+                user_info['id'],
+                charged_coach,
+                service_name='gemini',
+                action_type='desktop_shadowing_coach',
+                cost_units=in_tok + out_tok,
+                is_dry_run=is_dry_run,
+            )
+            eval_data['gemini_coaching'] = coaching_dict
+
+        total_credits = charged_ms + charged_coach
         return jsonify({
             'status': 'success',
-            'result': parsed,
-            'credits_cost': credits_cost,
+            'success': True,
+            'dry_run': bool(is_dry_run),
+            'result': eval_data,
+            'data': eval_data,
+            'credits_cost': total_credits,
             'remaining_credits': updated_user['remaining_credits'],
             'credits_used_today': updated_user['credits_used_today'],
             'credit_limit': updated_user['credit_limit'],
@@ -7509,18 +8104,520 @@ def api_desktop_proxy_shadowing():
     except urllib.error.HTTPError as e:
         err_body = e.read().decode('utf-8', errors='ignore')
         if e.code in (402, 403, 429):
-            set_api_error_flag('microsoft_speech', f"HTTP {e.code}: {err_body[:160]}")
+            set_api_error_flag(active_service, f"HTTP {e.code}: {err_body[:160]}")
             get_db().commit()
-        return jsonify({'status': 'error', 'error': f'雲端發音評測失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端發音評測失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
     except Exception as e:
-        return jsonify({'status': 'error', 'error': f'雲端發音評測失敗：{e}'}), 500
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端發音評測失敗：{e}'}), 500
     finally:
-        for p in (tmp_wav, tmp_16k):
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+        if os.path.exists(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+
+
+@app.route('/api/desktop/proxy_shadowing_coach', methods=['POST'])
+def api_desktop_proxy_shadowing_coach():
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    guard_err = _check_desktop_proxy_guard(user_info, 'shadowing_coach')
+    if guard_err:
+        return guard_err
+    data = request.get_json(silent=True) or {}
+    eval_data = data.get('eval_data')
+    if isinstance(eval_data, str):
+        try:
+            eval_data = json.loads(eval_data)
+        except Exception:
+            eval_data = None
+    if not isinstance(eval_data, dict):
+        return jsonify({'status': 'error', 'success': False, 'error': '缺少有效的 Azure 發音評測資料（eval_data）'}), 400
+    reference_text = (data.get('reference_text') or data.get('ref_text') or '').strip()
+    settings = get_system_settings()
+    is_dry_run = 1 if settings['dry_run_mode'] else 0
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    if not is_dry_run and not gemini_key:
+        return jsonify({'status': 'error', 'success': False, 'error': '線上版尚未設定 Gemini API Key'}), 503
+
+    try:
+        coaching_dict, in_tok, out_tok = _run_shadowing_gemini_coach_core(
+            eval_data, reference_text, settings, is_dry_run=is_dry_run
+        )
+        total_tok = in_tok + out_tok
+        actual_credits = max(
+            1,
+            math.ceil(
+                (in_tok / 1000.0) * settings['gemini_input_rate_per_1k']
+                + (out_tok / 1000.0) * settings['gemini_output_rate_per_1k']
+            ),
+        )
+        charged_credits = 0 if is_dry_run else actual_credits
+        updated_user = _deduct_desktop_credits(
+            user_info['id'],
+            charged_credits,
+            service_name='gemini',
+            action_type='desktop_shadowing_coach',
+            cost_units=total_tok,
+            is_dry_run=is_dry_run,
+        )
+        coaching_clean = {
+            'overall_critique': coaching_dict.get('overall_critique', ''),
+            'weakness_diagnosis': coaching_dict.get('weakness_diagnosis', ''),
+            'action_plan': coaching_dict.get('action_plan', ''),
+        }
+        return jsonify({
+            'status': 'success',
+            'success': True,
+            'dry_run': bool(is_dry_run),
+            'coaching': coaching_clean,
+            'credits_cost': charged_credits,
+            'remaining_credits': updated_user['remaining_credits'],
+            'credits_used_today': updated_user['credits_used_today'],
+            'credit_limit': updated_user['credit_limit'],
+        })
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        if e.code in (402, 403, 429):
+            set_api_error_flag('gemini', f"HTTP {e.code}: {err_body[:160]}")
+            get_db().commit()
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端跟讀講評失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
+    except Exception as e:
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端跟讀講評失敗：{e}'}), 500
+
+
+@app.route('/api/desktop/proxy_learning_analysis', methods=['POST'])
+def api_desktop_proxy_learning_analysis():
+    """嚴格無狀態 AI 綜合學習強弱項分析代理：僅記錄 api_usage_logs 與扣共用額度，絕不寫入 learning_analysis_reports。"""
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    content_len = request.content_length or 0
+    if content_len > DESKTOP_ANALYSIS_MAX_BODY_BYTES:
+        return jsonify({'status': 'error', 'success': False, 'error': f'分析請求內容超過大小上限（最大 {DESKTOP_ANALYSIS_MAX_BODY_BYTES} bytes）'}), 413
+    raw_body = request.get_data() or b''
+    if len(raw_body) > DESKTOP_ANALYSIS_MAX_BODY_BYTES:
+        return jsonify({'status': 'error', 'success': False, 'error': f'分析請求內容超過大小上限（最大 {DESKTOP_ANALYSIS_MAX_BODY_BYTES} bytes）'}), 413
+
+    guard_err = _check_desktop_proxy_guard(user_info, 'learning_analysis')
+    if guard_err:
+        return guard_err
+
+    try:
+        data = json.loads(raw_body.decode('utf-8')) if raw_body else {}
+    except Exception:
+        return jsonify({'status': 'error', 'success': False, 'error': '請求主體不是合法的 JSON 格式'}), 400
+    if not isinstance(data, dict):
+        return jsonify({'status': 'error', 'success': False, 'error': '請求主體格式錯誤'}), 400
+    summary_payload = data.get('summary_payload')
+    if not isinstance(summary_payload, dict) or not summary_payload:
+        return jsonify({'status': 'error', 'success': False, 'error': '缺少有效的學習數據摘要（summary_payload）'}), 400
+
+    settings = get_system_settings()
+    is_dry_run = 1 if settings['dry_run_mode'] else 0
+    gemini_key = (settings.get('gemini_api_key') or '').strip()
+    if not is_dry_run and not gemini_key:
+        return jsonify({'status': 'error', 'success': False, 'error': '線上版尚未設定 Gemini API Key'}), 503
+
+    try:
+        analysis_dict, in_tok, out_tok = _run_learning_analysis_gemini(
+            summary_payload, settings, is_dry_run=is_dry_run
+        )
+        total_tok = in_tok + out_tok
+        actual_credits = max(
+            1,
+            math.ceil(
+                (in_tok / 1000.0) * settings['gemini_input_rate_per_1k']
+                + (out_tok / 1000.0) * settings['gemini_output_rate_per_1k']
+            ),
+        )
+        charged_credits = 0 if is_dry_run else actual_credits
+        updated_user = _deduct_desktop_credits(
+            user_info['id'],
+            charged_credits,
+            service_name='gemini',
+            action_type='desktop_learning_analysis',
+            cost_units=total_tok,
+            is_dry_run=is_dry_run,
+        )
+        return jsonify({
+            'status': 'success',
+            'success': True,
+            'dry_run': bool(is_dry_run),
+            'analysis': analysis_dict,
+            'credits_cost': charged_credits,
+            'remaining_credits': updated_user['remaining_credits'],
+            'credits_used_today': updated_user['credits_used_today'],
+            'credit_limit': updated_user['credit_limit'],
+        })
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        if e.code in (402, 403, 429):
+            set_api_error_flag('gemini', f"HTTP {e.code}: {err_body[:160]}")
+            get_db().commit()
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端 AI 學習分析失敗（HTTP {e.code}）：{err_body[:200] or e}'}), 500
+    except Exception as e:
+        return jsonify({'status': 'error', 'success': False, 'error': f'雲端 AI 學習分析失敗：{e}'}), 500
+
+
+@app.route('/api/desktop/catalog', methods=['GET'])
+def api_desktop_catalog():
+    user_info, err = _authenticate_desktop_token_optional()
+    if err:
+        return err
+    allowed = _allowed_visibilities_for_user(user_info)
+    db = get_db()
+    cur = db.cursor()
+
+    interp_rows = cur.execute("""
+        SELECT topic_id, title, category, direction, question_no, visibility, created_at
+        FROM interpreting_topics
+        ORDER BY CASE WHEN IFNULL(question_no, 0) > 0 THEN 0 ELSE 1 END, question_no ASC, created_at DESC
+    """).fetchall()
+    interpreting_list = []
+    for r in interp_rows:
+        if _normalize_visibility(r['visibility']) not in allowed:
+            continue
+        summary, _ = _build_desktop_topic_payload(cur, 'interpreting', r)
+        interpreting_list.append(summary)
+
+    shadow_rows = cur.execute("""
+        SELECT topic_id, title, category, question_no, visibility, created_at
+        FROM shadowing_topics
+        ORDER BY CASE WHEN IFNULL(question_no, 0) > 0 THEN 0 ELSE 1 END, question_no ASC, created_at DESC
+    """).fetchall()
+    shadowing_list = []
+    for r in shadow_rows:
+        if _normalize_visibility(r['visibility']) not in allowed:
+            continue
+        summary, _ = _build_desktop_topic_payload(cur, 'shadowing', r)
+        shadowing_list.append(summary)
+
+    return jsonify({
+        'status': 'ok',
+        'success': True,
+        'access_group': user_info['access_group'] if user_info else 'guest',
+        'allowed_visibilities': sorted(list(allowed)),
+        'interpreting': interpreting_list,
+        'shadowing': shadowing_list,
+    })
+
+
+@app.route('/api/desktop/topic/<string:mode>/<path:topic_id>', methods=['GET'])
+def api_desktop_topic_detail(mode, topic_id):
+    if mode not in ('interpreting', 'shadowing'):
+        return jsonify({'status': 'error', 'success': False, 'error': '無效的題庫模式'}), 404
+    user_info, err = _authenticate_desktop_token_optional()
+    if err:
+        return err
+
+    db = get_db()
+    cur = db.cursor()
+    if mode == 'interpreting':
+        row = cur.execute(
+            "SELECT topic_id, title, category, direction, question_no, visibility, created_at FROM interpreting_topics WHERE topic_id = ?",
+            (topic_id,),
+        ).fetchone()
+    else:
+        row = cur.execute(
+            "SELECT topic_id, title, category, question_no, visibility, created_at FROM shadowing_topics WHERE topic_id = ?",
+            (topic_id,),
+        ).fetchone()
+
+    if not row:
+        return jsonify({'status': 'error', 'success': False, 'error': '找不到對應題組'}), 404
+
+    vis = _normalize_visibility(row['visibility'])
+    allowed = _allowed_visibilities_for_user(user_info)
+    if vis not in allowed:
+        if user_info is None:
+            return jsonify({'status': 'error', 'success': False, 'error': '此題組需登入具備權限的帳號後才可存取'}), 401
+        return jsonify({'status': 'error', 'success': False, 'error': '帳號權限不足，無法存取此題組'}), 403
+
+    _, full_payload = _build_desktop_topic_payload(cur, mode, row)
+    return jsonify({
+        'status': 'ok',
+        'success': True,
+        'mode': mode,
+        'topic': full_payload,
+    })
+
+
+@app.route('/api/desktop/media/topic/<string:mode>/<path:topic_id>/<path:filename>', methods=['GET'])
+def api_desktop_media_topic(mode, topic_id, filename):
+    if mode not in ('interpreting', 'shadowing'):
+        return jsonify({'status': 'error', 'success': False, 'error': '無效的題庫模式'}), 404
+    user_info, err = _authenticate_desktop_token_optional()
+    if err:
+        return err
+
+    if not filename or '/' in filename or '\\' in filename or '..' in filename or '\x00' in filename or os.path.basename(filename) != filename:
+        return jsonify({'status': 'error', 'success': False, 'error': '非法的檔案名稱'}), 403
+
+    db = get_db()
+    cur = db.cursor()
+    if mode == 'interpreting':
+        row = cur.execute("SELECT topic_id, visibility FROM interpreting_topics WHERE topic_id = ?", (topic_id,)).fetchone()
+    else:
+        row = cur.execute("SELECT topic_id, visibility FROM shadowing_topics WHERE topic_id = ?", (topic_id,)).fetchone()
+
+    if not row:
+        return jsonify({'status': 'error', 'success': False, 'error': '找不到對應題組'}), 404
+
+    vis = _normalize_visibility(row['visibility'])
+    allowed = _allowed_visibilities_for_user(user_info)
+    if vis not in allowed:
+        if user_info is None:
+            return jsonify({'status': 'error', 'success': False, 'error': '此音檔需登入具備權限的帳號後才可下載'}), 401
+        return jsonify({'status': 'error', 'success': False, 'error': '帳號權限不足，無法下載此音檔'}), 403
+
+    registered_files = set()
+    if mode == 'interpreting':
+        for seg in cur.execute("SELECT audio_path FROM interpreting_segments WHERE topic_id = ?", (topic_id,)).fetchall():
+            if seg['audio_path']:
+                registered_files.add(os.path.basename(seg['audio_path'].strip().split('?', 1)[0]))
+    else:
+        for seg in cur.execute("SELECT audio_path, male_audio_path FROM shadowing_segments WHERE topic_id = ?", (topic_id,)).fetchall():
+            if seg['audio_path']:
+                registered_files.add(os.path.basename(seg['audio_path'].strip().split('?', 1)[0]))
+            if seg['male_audio_path']:
+                registered_files.add(os.path.basename(seg['male_audio_path'].strip().split('?', 1)[0]))
+
+    if filename not in registered_files:
+        return jsonify({'status': 'error', 'success': False, 'error': '該檔案不屬於指定題組'}), 404
+
+    upload_base = os.path.abspath(app.config['UPLOAD_FOLDER'])
+    sub_base = os.path.abspath(app.config['SUBMISSION_FOLDER'])
+    phys_path = os.path.abspath(os.path.join(upload_base, filename))
+    if (
+        not phys_path.startswith(upload_base + os.sep)
+        or phys_path.startswith(sub_base + os.sep)
+        or not os.path.isfile(phys_path)
+    ):
+        return jsonify({'status': 'error', 'success': False, 'error': '伺服器上找不到該音檔'}), 404
+
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename, conditional=True)
+
+
+@app.route('/api/desktop/my_submissions', methods=['GET'])
+def api_desktop_my_submissions():
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    cleanup_expired_submissions_and_files()
+
+    since_str = (request.args.get('since') or '').strip()
+    try:
+        limit = int(request.args.get('limit', 200) or 200)
+    except ValueError:
+        limit = 200
+    limit = max(1, min(500, limit))
+
+    db = get_db()
+    cur = db.cursor()
+    sub_base = os.path.abspath(app.config['SUBMISSION_FOLDER'])
+
+    def _has_phys_submission_audio(audio_path):
+        if not audio_path or not audio_path.startswith('/static/uploads/submissions/'):
+            return False
+        safe_name = os.path.basename(audio_path.strip().split('?', 1)[0])
+        if not safe_name or '..' in safe_name:
+            return False
+        phys = os.path.abspath(os.path.join(sub_base, safe_name))
+        return phys.startswith(sub_base + os.sep) and os.path.isfile(phys)
+
+    interp_sql = """
+        SELECT s.id, s.topic_id, s.segment_id, s.mode_type, s.audio_path,
+               s.translation_score AS score, s.ai_feedback,
+               IFNULL(s.credits_cost, 0) AS credits_cost,
+               IFNULL(s.is_dry_run, 0) AS is_dry_run,
+               datetime(s.created_at, 'localtime') AS created_at,
+               IFNULL(t.title, s.topic_id) AS topic_title,
+               IFNULL(t.direction, 'ko-to-zh') AS direction,
+               IFNULL(t.category, '一般教材') AS category,
+               IFNULL(t.question_no, 0) AS question_no,
+               IFNULL(seg.segment_index, 1) AS segment_index,
+               IFNULL(seg.segment_title, '') AS segment_title,
+               IFNULL(seg.full_target_text, '') AS target_text
+        FROM interpreting_submissions s
+        LEFT JOIN interpreting_topics t ON s.topic_id = t.topic_id
+        LEFT JOIN interpreting_segments seg ON s.segment_id = seg.id
+        WHERE s.user_id = ? AND IFNULL(s.is_deleted, 0) = 0
+    """
+    interp_params = [user_info['id']]
+    if since_str:
+        interp_sql += " AND datetime(s.created_at, 'localtime') >= ?"
+        interp_params.append(since_str)
+    interp_sql += " ORDER BY datetime(s.created_at, 'localtime') DESC, s.id DESC LIMIT ?"
+    interp_params.append(limit)
+
+    submissions = []
+    for r in cur.execute(interp_sql, interp_params).fetchall():
+        src_text = ''
+        if r['segment_id']:
+            s_rows = cur.execute(
+                "SELECT source_text FROM interpreting_sentences WHERE segment_id = ? ORDER BY order_index ASC, id ASC",
+                (r['segment_id'],),
+            ).fetchall()
+            src_text = " ".join([sr['source_text'] for sr in s_rows if sr['source_text']])
+        try:
+            eval_data = json.loads(r['ai_feedback'] or '{}')
+            if not isinstance(eval_data, dict):
+                eval_data = {}
+        except Exception:
+            eval_data = {}
+        has_audio = _has_phys_submission_audio(r['audio_path'])
+        submissions.append({
+            'id': int(r['id']),
+            'mode': 'interpreting',
+            'cloud_source_key': f"cloud:interpreting:{int(r['id'])}",
+            'topic_id': r['topic_id'],
+            'topic_title': r['topic_title'],
+            'direction': r['direction'],
+            'category': r['category'],
+            'question_no': int(r['question_no'] or 0),
+            'segment_id': r['segment_id'],
+            'segment_index': int(r['segment_index'] or 1),
+            'segment_title': r['segment_title'] or '',
+            'mode_type': r['mode_type'] or 'full',
+            'source_text': src_text,
+            'target_text': r['target_text'] or '',
+            'score': r['score'],
+            'eval_data': eval_data,
+            'credits_cost': int(r['credits_cost'] or 0),
+            'is_dry_run': bool(r['is_dry_run']),
+            'has_audio': has_audio,
+            'audio_download_url': f"/api/desktop/media/submission/interpreting/{int(r['id'])}" if has_audio else '',
+            'created_at': str(r['created_at'] or ''),
+        })
+
+    shadow_sql = """
+        SELECT s.id, s.topic_id, s.segment_id, s.audio_path,
+               s.pronunciation_score AS score, s.accuracy_score, s.fluency_score,
+               s.word_details,
+               IFNULL(s.credits_cost, 0) AS credits_cost,
+               IFNULL(s.is_dry_run, 0) AS is_dry_run,
+               datetime(s.created_at, 'localtime') AS created_at,
+               IFNULL(t.title, s.topic_id) AS topic_title,
+               IFNULL(t.category, '一般教材') AS category,
+               IFNULL(t.question_no, 0) AS question_no,
+               IFNULL(seg.segment_index, 1) AS segment_index,
+               IFNULL(seg.segment_title, '') AS segment_title
+        FROM shadowing_submissions s
+        LEFT JOIN shadowing_topics t ON s.topic_id = t.topic_id
+        LEFT JOIN shadowing_segments seg ON s.segment_id = seg.id
+        WHERE s.user_id = ? AND IFNULL(s.is_deleted, 0) = 0
+    """
+    shadow_params = [user_info['id']]
+    if since_str:
+        shadow_sql += " AND datetime(s.created_at, 'localtime') >= ?"
+        shadow_params.append(since_str)
+    shadow_sql += " ORDER BY datetime(s.created_at, 'localtime') DESC, s.id DESC LIMIT ?"
+    shadow_params.append(limit)
+
+    for r in cur.execute(shadow_sql, shadow_params).fetchall():
+        src_text = ''
+        if r['segment_id']:
+            s_rows = cur.execute(
+                "SELECT source_text FROM shadowing_sentences WHERE segment_id = ? ORDER BY order_index ASC, start_time ASC, id ASC",
+                (r['segment_id'],),
+            ).fetchall()
+            src_text = " ".join([sr['source_text'] for sr in s_rows if sr['source_text']])
+        try:
+            raw_wd = json.loads(r['word_details'] or '[]')
+        except Exception:
+            raw_wd = []
+        if isinstance(raw_wd, dict):
+            eval_data = {
+                'pronunciation_score': r['score'],
+                'accuracy_score': r['accuracy_score'],
+                'fluency_score': r['fluency_score'],
+                'completeness_score': raw_wd.get('completeness_score', '-'),
+                'prosody_score': raw_wd.get('prosody_score', '-'),
+                'words': raw_wd.get('words', []),
+                'gemini_coaching': raw_wd.get('gemini_coaching'),
+            }
+        else:
+            eval_data = {
+                'pronunciation_score': r['score'],
+                'accuracy_score': r['accuracy_score'],
+                'fluency_score': r['fluency_score'],
+                'completeness_score': '-',
+                'prosody_score': '-',
+                'words': raw_wd if isinstance(raw_wd, list) else [],
+                'gemini_coaching': None,
+            }
+        has_audio = _has_phys_submission_audio(r['audio_path'])
+        submissions.append({
+            'id': int(r['id']),
+            'mode': 'shadowing',
+            'cloud_source_key': f"cloud:shadowing:{int(r['id'])}",
+            'topic_id': r['topic_id'],
+            'topic_title': r['topic_title'],
+            'direction': 'shadowing',
+            'category': r['category'],
+            'question_no': int(r['question_no'] or 0),
+            'segment_id': r['segment_id'],
+            'segment_index': int(r['segment_index'] or 1),
+            'segment_title': r['segment_title'] or '',
+            'mode_type': 'shadowing',
+            'source_text': src_text,
+            'target_text': '',
+            'score': r['score'],
+            'accuracy_score': r['accuracy_score'],
+            'fluency_score': r['fluency_score'],
+            'eval_data': eval_data,
+            'credits_cost': int(r['credits_cost'] or 0),
+            'is_dry_run': bool(r['is_dry_run']),
+            'has_audio': has_audio,
+            'audio_download_url': f"/api/desktop/media/submission/shadowing/{int(r['id'])}" if has_audio else '',
+            'created_at': str(r['created_at'] or ''),
+        })
+
+    submissions.sort(key=lambda x: (x.get('created_at') or '', x.get('id') or 0), reverse=True)
+    submissions = submissions[:limit]
+    return jsonify({
+        'status': 'ok',
+        'success': True,
+        'count': len(submissions),
+        'submissions': submissions,
+    })
+
+
+@app.route('/api/desktop/media/submission/<string:mode>/<int:sub_id>', methods=['GET'])
+def api_desktop_media_submission(mode, sub_id):
+    user_info, err = _authenticate_desktop_token()
+    if err:
+        return err
+    if mode not in ('interpreting', 'shadowing'):
+        return jsonify({'status': 'error', 'success': False, 'error': '無效的紀錄類型'}), 404
+
+    db = get_db()
+    table = 'interpreting_submissions' if mode == 'interpreting' else 'shadowing_submissions'
+    row = db.execute(
+        f"SELECT id, user_id, audio_path, IFNULL(is_deleted, 0) AS is_deleted FROM {table} WHERE id = ?",
+        (sub_id,),
+    ).fetchone()
+    if not row or int(row['is_deleted'] or 0) != 0:
+        return jsonify({'status': 'error', 'success': False, 'error': '找不到對應的練習紀錄'}), 404
+    if int(row['user_id']) != int(user_info['id']):
+        return jsonify({'status': 'error', 'success': False, 'error': '權限不足，僅可下載本人的練習錄音'}), 403
+
+    audio_path = (row['audio_path'] or '').strip()
+    if not audio_path.startswith('/static/uploads/submissions/'):
+        return jsonify({'status': 'error', 'success': False, 'error': '此紀錄未包含有效的錄音檔案'}), 404
+
+    safe_name = os.path.basename(audio_path.split('?', 1)[0])
+    if not safe_name or '/' in safe_name or '\\' in safe_name or '..' in safe_name:
+        return jsonify({'status': 'error', 'success': False, 'error': '非法的錄音檔名'}), 403
+
+    sub_base = os.path.abspath(app.config['SUBMISSION_FOLDER'])
+    phys_path = os.path.abspath(os.path.join(sub_base, safe_name))
+    if not phys_path.startswith(sub_base + os.sep) or not os.path.isfile(phys_path):
+        return jsonify({'status': 'error', 'success': False, 'error': '伺服器上找不到此錄音檔案'}), 404
+
+    return send_from_directory(app.config['SUBMISSION_FOLDER'], safe_name, conditional=True)
 
 
 if __name__ == '__main__':

@@ -14,7 +14,7 @@
 - **存取與傳輸防護**：
   - 使用者個人錄音檔（`/static/uploads/submissions/*`）採登入驗證與帳號隔離控管，僅限本人及系統管理員存取，未登入或跨帳號請求均予拒絕（回傳 HTTP 401／403）。
   - Cookie 啟用 `HttpOnly` 與 `SameSite=Lax` 屬性（HTTPS 環境併啟用 `Secure`）；HTTP 回應標頭配置 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`（HTTPS 環境併啟用 `HSTS`）。
-  - 狀態變更請求均執行同源（CSRF）驗證；登入、註冊與管理日誌解鎖皆設滑動視窗速率限制；連續閒置 10 分鐘自動登出並終止工作階段紀錄。
+  - 狀態變更請求均執行同源（CSRF）驗證；登入、註冊與管理日誌解鎖皆設滑動視窗速率限制；連續閒置 30 分鐘自動登出並終止工作階段紀錄。
 
 ## 檔案結構與用途
 | 檔案 | 用途說明 |

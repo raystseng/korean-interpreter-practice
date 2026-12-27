@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
     last_reset_date TEXT DEFAULT '',
     admin_note TEXT DEFAULT '',
     activation_code TEXT DEFAULT '',
+    access_group TEXT DEFAULT 'class',
     created_at TEXT DEFAULT ''
 );
 
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS activation_codes (
     token_limit INTEGER DEFAULT 50000,
     ms_duration_limit INTEGER DEFAULT 600,
     credit_limit INTEGER DEFAULT 3000,
+    access_group TEXT DEFAULT 'class',
     is_active INTEGER DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS interpreting_topics (
     direction TEXT DEFAULT 'ko-to-zh', -- zh-to-ko / ko-to-zh
     question_no INTEGER DEFAULT 0,
     author_name TEXT DEFAULT '',
+    visibility TEXT DEFAULT 'class',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -100,6 +103,7 @@ CREATE TABLE IF NOT EXISTS shadowing_topics (
     category TEXT NOT NULL,
     question_no INTEGER DEFAULT 0,
     author_name TEXT DEFAULT '',
+    visibility TEXT DEFAULT 'class',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

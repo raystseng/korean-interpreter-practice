@@ -4,6 +4,26 @@
 
 ---
 
+## [v2.7.0] - 2026-12-27
+
+### 雙端整合 API、三級題庫權限、`.zip` 教材包互通與全站暖紙風格統一
+- **補齊 12 條 `/api/desktop/*` 桌面版「韓譯札記」整合契約與對外防護**：
+  - 新增 `GET /api/desktop/version`（版本相容與公告）、`POST /api/desktop/proxy_shadowing_coach`、`POST /api/desktop/proxy_learning_analysis`、`GET /api/desktop/catalog`、`GET /api/desktop/topic/<mode>/<topic_id>`、`GET /api/desktop/media/topic/<mode>/<topic_id>/<filename>`、`GET /api/desktop/my_submissions`、`GET /api/desktop/media/submission/<mode>/<sub_id>`。
+  - 升級 `POST /api/desktop/proxy_interpreting` 與 `POST /api/desktop/proxy_shadowing`：統一改用兩階段隔離口譯評分引擎（`_grade_interpreting_two_stage`）與動態切分發音評測（`_evaluate_shadowing_adaptive`，支援 `analysis_mode=detailed` 深度講評），並保留舊版相容欄位。
+  - 統一施加對外防濫用護欄：上傳音檔上限 15 MB（`413`）、時長與過短檢查（`400`）、學習分析主體上限 64 KB（`413`）、單帳號每分鐘 12 次速率限制（`429`）與額度歸零攔截（`402`）。
+  - `POST /api/desktop/proxy_learning_analysis` 嚴格維持無狀態邊界：僅寫入 `api_usage_logs` 與扣減共用額度，絕不寫入線上 `learning_analysis_reports` 或任何成績表。
+- **題庫三級權限分級與個人錄音隔離**：
+  - 資料表新增並冪等遷移 `users.access_group`、`activation_codes.access_group`（`class` / `external`）與 `interpreting_topics.visibility`、`shadowing_topics.visibility`（`public` / `class` / `admin`），既有資料一律預設並回填為 `'class'` 防考題外流。
+  - 對外題庫目錄與明細均含 `version_hash` 供桌面端增量比對更新，嚴格排除 `author_name`，音檔下載全面驗權並阻擋路徑穿越；`my_submissions` 與個人錄音下載嚴格隔離僅限本人且未刪除紀錄。
+- **管理後台升級與 `.zip` 教材分享包互通**：
+  - `/admin/import_topic_bundle` 同時支援 `sync_bundle.json` 與桌面版 `.zip` 教材分享包（防 ZipSlip／單檔 50 MB 與總檔數 500 上限／禁寫 `submissions/`／既有題保留原 `visibility`），並補齊後台可見度、帳號群組與桌面版本設定表單。
+- **全站視覺系統統一對齊 Warm Paper & Studio Ink（零更動交互邏輯）**：
+  - 全站前後台與公開頁面升級為 Warm Paper（淺色紙墨）與 Warm Obsidian（深色黑曜石）設計系統、56px 毛玻璃頂列、品牌圖示 `app-icon.svg` 與暖紙化管理後台側邊欄，完整保留大廳、口譯／跟讀訓練艙互動流程與行動端 RWD。
+- **文件與測試**：
+  - 新增自動化整合測試 `tests/test_desktop_integration.py`、API 契約規格書 `docs/specs/desktop-integration-api.md` 與架構決策記錄 `docs/adr/0001-cloud-desktop-boundary.md`，並修正 `README.md` 閒置登出時間說明（10 分鐘 → 30 分鐘）。
+
+---
+
 ## [v2.6.1] - 2026-12-27
 
 ### 桌面版代理帳務追蹤與跨日透支規則統一
