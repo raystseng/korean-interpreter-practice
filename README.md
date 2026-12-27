@@ -1,6 +1,17 @@
-# 韓語口譯與影子跟讀練習系統（Korean Interpreter Practice）
+# 韓譯札記 — 韓語口譯與影子跟讀練習系統（Korean Interpreter Practice）
 
-本專案為「韓語口譯期末考練習系統」之後端應用程式原始碼與雲端部署設定，公開供使用者檢視資料流向、隱私權保護與資安實作細節（前端介面範本與靜態樣式檔未納入本儲存庫）。
+本專案為「韓譯札記（韓語口譯與影子跟讀練習系統）」之後端應用程式原始碼與雲端部署設定，公開供使用者檢視資料流向、隱私權保護與資安實作細節（前端介面範本與靜態樣式檔未納入本儲存庫）。
+
+## 桌面版「韓譯札記」下載（v1.1.0）
+桌面版支援本機永久保存錄音與紀錄、自建教材與 `.zip` 教材分享包匯出入、登入線上帳號共用額度或自備 API 金鑰（BYOK）：
+
+| 平台 | 架構 | 直接下載連結 |
+| :--- | :--- | :--- |
+| macOS（M1 / M2 / M3 / M4） | Apple Silicon (`arm64`) | [HanYeok-Studio-1.1.0-mac-arm64.dmg](https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-arm64.dmg) |
+| macOS（Intel） | `x64` | [HanYeok-Studio-1.1.0-mac-x64.dmg](https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-x64.dmg) |
+| Windows | `x64` | [HanYeok-Studio-1.1.0-win-x64.exe](https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-win-x64.exe) |
+
+所有版本與自動更新檔（含 `.zip` / `.blockmap` / `latest-mac.yml` / `latest.yml`）：[hanyeok-studio-releases v1.1.0](https://github.com/raystseng/hanyeok-studio-releases/releases/tag/v1.1.0)
 
 ## 核心功能
 - **逐步口譯練習（韓翻中／中翻韓）**：支援整段與逐句模式、考場盲測模式、Web Audio API 取樣級單句播放與暫停續播、Gemini 付費 API 聽寫與口譯講評。

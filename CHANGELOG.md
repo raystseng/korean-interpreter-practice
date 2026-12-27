@@ -4,7 +4,7 @@
 
 ---
 
-## [v2.7.2] - 2026-12-27
+## [v3.0.2] - 2026-12-27
 
 ### 修復線上網頁版題庫可見度（`visibility`／`access_group`）權限隔離
 - **補齊 `User.access_group` 與共用可見度輔助函式**：`User` 與 `load_user()` 正式載入 `access_group`，新增 `_allowed_visibilities_for_current_user()`、`_is_topic_visible_to_current_user()` 與 `_visibility_sql_clause()`，統一三級權限（未登入／`external` → 僅 `public`、`class` → `public` + `class`、`admin` → 全部）。
@@ -13,20 +13,20 @@
 
 ---
 
-## [v2.7.1] - 2026-12-27
+## [v3.0.1] - 2026-12-27
 
 ### 後台跨日用量即時刷新、品牌更名與全站視覺／無障礙打磨
 - **後台跨日用量即時刷新**：新增 `refresh_all_stale_user_quotas()` 並於 `admin_dashboard()` 呼叫，解決未於當日登入之帳號在後台仍顯示昨日 `credits_used_today` 的問題；手動重設額度（`reset_today`）同步更新 `last_reset_date`。
 - **全站品牌與文案統一**：統一更名為「韓譯札記」，並將「口譯備考進度總覽」全面改為「口譯練習進度總覽」。
 - **介面修復與按鍵微動效**：修復跨頁 `.form-select` 雙箭頭與文字折行、大廳 `#nav-back-btn` 誤顯與幽靈間距；依 Emil Kowalski 原則打磨全站按鍵懸停與按壓回饋（排除分段頁籤與按鈕群組 hover 上浮、補齊觸控按壓與 `prefers-reduced-motion`）。
-- **使用教學、隱私權聲明與桌面版入口**：審查更新 `/guide` 與 `/privacy` 對齊 `v2.7.x` 雙端架構（無狀態代理與 30 天封存說明），並於教學頁及大廳補齊桌面版下載連結與雙端差異比較。
+- **使用教學、隱私權聲明與桌面版入口**：審查更新 `/guide` 與 `/privacy` 對齊 `v3.0.x` 雙端架構（無狀態代理與 30 天封存說明），並於教學頁及大廳補齊桌面版下載連結與雙端差異比較。
 - **無障礙與視覺稽核修復**：依 `impeccable detect` 修正 `.credits-pill` 行高、`.btn-outline-danger`／`.btn-outline-teal` 對比度、`.hero-banner .btn-amber:hover` 權重，並修正後台與說明頁之標題階層、最小字級與表格內距（審查評分提升至 38/40）。
 
 ---
 
-## [v2.7.0] - 2026-12-27
+## [v3.0.0] - 2026-12-27
 
-### 雙端整合 API、三級題庫權限、`.zip` 教材包互通與全站暖紙風格統一
+### 大版本升級：雙端整合架構、三級題庫權限、`.zip` 教材包互通與全站暖紙風格統一
 - **補齊 12 條 `/api/desktop/*` 桌面版「韓譯札記」整合契約與對外防護**：
   - 新增 `GET /api/desktop/version`（版本相容與公告）、`POST /api/desktop/proxy_shadowing_coach`、`POST /api/desktop/proxy_learning_analysis`、`GET /api/desktop/catalog`、`GET /api/desktop/topic/<mode>/<topic_id>`、`GET /api/desktop/media/topic/<mode>/<topic_id>/<filename>`、`GET /api/desktop/my_submissions`、`GET /api/desktop/media/submission/<mode>/<sub_id>`。
   - 升級 `POST /api/desktop/proxy_interpreting` 與 `POST /api/desktop/proxy_shadowing`：統一改用兩階段隔離口譯評分引擎（`_grade_interpreting_two_stage`）與動態切分發音評測（`_evaluate_shadowing_adaptive`，支援 `analysis_mode=detailed` 深度講評），並保留舊版相容欄位。
@@ -39,6 +39,11 @@
   - `/admin/import_topic_bundle` 同時支援 `sync_bundle.json` 與桌面版 `.zip` 教材分享包（防 ZipSlip／單檔 50 MB 與總檔數 500 上限／禁寫 `submissions/`／既有題保留原 `visibility`），並補齊後台可見度、帳號群組與桌面版本設定表單。
 - **全站視覺系統統一對齊 Warm Paper & Studio Ink（零更動交互邏輯）**：
   - 全站前後台與公開頁面升級為 Warm Paper（淺色紙墨）與 Warm Obsidian（深色黑曜石）設計系統、56px 毛玻璃頂列、品牌圖示 `app-icon.svg` 與暖紙化管理後台側邊欄，完整保留大廳、口譯／跟讀訓練艙互動流程與行動端 RWD。
+- **配套桌面版「韓譯札記」v1.1.0 下載節點**：
+  - Apple Silicon Mac (`arm64`)：`https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-arm64.dmg`
+  - Intel Mac (`x64`)：`https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-mac-x64.dmg`
+  - Windows (`x64`)：`https://github.com/raystseng/hanyeok-studio-releases/releases/download/v1.1.0/HanYeok-Studio-1.1.0-win-x64.exe`
+  - Releases 總覽：`https://github.com/raystseng/hanyeok-studio-releases/releases/tag/v1.1.0`
 - **文件與測試**：
   - 新增自動化整合測試 `tests/test_desktop_integration.py`、API 契約規格書 `docs/specs/desktop-integration-api.md` 與架構決策記錄 `docs/adr/0001-cloud-desktop-boundary.md`，並修正 `README.md` 閒置登出時間說明（10 分鐘 → 30 分鐘）。
 

@@ -2,7 +2,7 @@
 
 本文件為線上版（`ai_interpreter_test`，`interpreter.hangsin.info`）與桌面版「韓譯札記」（`ai_interpreter_desktop`）長期共用之單一 API 契約來源。
 
-- **版本基線**：線上版 `v2.7.0` 起
+- **版本基線**：線上版 `v3.0.0` 起
 - **驗證機制**：`X-Desktop-Token` HTTP Header（由 `itsdangerous.URLSafeTimedSerializer` 簽發，有效期 30 天，綁定使用者密碼雜湊前 16 碼；密碼變更後舊憑證立即失效回傳 `401`）
 - **CSRF 與單裝置 Session**：`/api/desktop/*` 不依賴瀏覽器 Cookie Session，不受網頁端單裝置登入踢出影響，亦不放寬網頁端 CSRF 檢查。
 
@@ -52,7 +52,7 @@
   "recommended_version": "1.1.0",
   "release_repo": "raystseng/hanyeok-studio-releases",
   "notice": "",
-  "server_app_version": "v2.7.0"
+  "server_app_version": "v3.0.0"
 }
 ```
 

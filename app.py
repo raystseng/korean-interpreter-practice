@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.7.2').strip() or 'v2.7.2'
+APP_VERSION = os.environ.get('APP_VERSION', 'v3.0.2').strip() or 'v3.0.2'
 DESKTOP_MAX_AUDIO_BYTES = 15 * 1024 * 1024
 DESKTOP_PROXY_RATE_MAX_HITS = 12
 DESKTOP_PROXY_RATE_WINDOW_SEC = 60
