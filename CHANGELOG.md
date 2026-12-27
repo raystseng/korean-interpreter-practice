@@ -4,6 +4,17 @@
 
 ---
 
+## [v2.7.1] - 2026-12-27
+
+### 後台跨日用量即時刷新、品牌更名與全站視覺／無障礙打磨
+- **後台跨日用量即時刷新**：新增 `refresh_all_stale_user_quotas()` 並於 `admin_dashboard()` 呼叫，解決未於當日登入之帳號在後台仍顯示昨日 `credits_used_today` 的問題；手動重設額度（`reset_today`）同步更新 `last_reset_date`。
+- **全站品牌與文案統一**：統一更名為「韓譯札記」，並將「口譯備考進度總覽」全面改為「口譯練習進度總覽」。
+- **介面修復與按鍵微動效**：修復跨頁 `.form-select` 雙箭頭與文字折行、大廳 `#nav-back-btn` 誤顯與幽靈間距；依 Emil Kowalski 原則打磨全站按鍵懸停與按壓回饋（排除分段頁籤與按鈕群組 hover 上浮、補齊觸控按壓與 `prefers-reduced-motion`）。
+- **使用教學、隱私權聲明與桌面版入口**：審查更新 `/guide` 與 `/privacy` 對齊 `v2.7.x` 雙端架構（無狀態代理與 30 天封存說明），並於教學頁及大廳補齊桌面版下載連結與雙端差異比較。
+- **無障礙與視覺稽核修復**：依 `impeccable detect` 修正 `.credits-pill` 行高、`.btn-outline-danger`／`.btn-outline-teal` 對比度、`.hero-banner .btn-amber:hover` 權重，並修正後台與說明頁之標題階層、最小字級與表格內距（審查評分提升至 38/40）。
+
+---
+
 ## [v2.7.0] - 2026-12-27
 
 ### 雙端整合 API、三級題庫權限、`.zip` 教材包互通與全站暖紙風格統一

@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.7.0').strip() or 'v2.7.0'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.7.1').strip() or 'v2.7.1'
 DESKTOP_MAX_AUDIO_BYTES = 15 * 1024 * 1024
 DESKTOP_PROXY_RATE_MAX_HITS = 12
 DESKTOP_PROXY_RATE_WINDOW_SEC = 60
@@ -647,6 +647,32 @@ def check_and_refresh_user_quota(user_id):
         
     rem_credits = -1 if credit_limit < 0 else (credit_limit - used_credits)
     return rem_credits, used_credits, credit_limit
+
+def refresh_all_stale_user_quotas():
+    """將所有 last_reset_date 非今日的帳號執行跨日歸零／透支結轉，避免後台顯示昨日舊用量。"""
+    today_str = datetime.date.today().isoformat()
+    db = get_db()
+    cur = db.cursor()
+    cur.execute(
+        "SELECT id, credit_limit, credits_used_today FROM users WHERE IFNULL(last_reset_date, '') != ?",
+        (today_str,)
+    )
+    stale_rows = cur.fetchall()
+    if not stale_rows:
+        return 0
+    for row in stale_rows:
+        credit_limit = row['credit_limit'] if row['credit_limit'] is not None else 3000
+        used_credits = row['credits_used_today'] if row['credits_used_today'] is not None else 0
+        if credit_limit < 0:
+            new_used = 0
+        else:
+            new_used = max(0, used_credits - credit_limit)
+        cur.execute(
+            "UPDATE users SET credits_used_today = ?, tokens_used_today = 0, ms_duration_used_today = 0, last_reset_date = ? WHERE id = ?",
+            (new_used, today_str, row['id'])
+        )
+    db.commit()
+    return len(stale_rows)
 
 def cleanup_expired_submissions_and_files(force=False):
     global _LAST_CLEANUP_TS
@@ -2034,7 +2060,7 @@ def export_single_submission():
     <html lang="zh-Hant">
     <head>
         <meta charset="UTF-8">
-        <title>韓語口譯期末考練習系統 - 練習成果存檔 ({topic_title})</title>
+        <title>韓譯札記 HanYeok Studio - 練習成果存檔 ({topic_title})</title>
         <style>
             body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #E8ECEB; padding: 25px; color: #2D3E4E; }}
             .container {{ max-width: 780px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 12px; border: 1px solid #8CBDB9; box-shadow: 0 4px 14px rgba(45,62,78,0.08); }}
@@ -2047,7 +2073,7 @@ def export_single_submission():
     </head>
     <body>
         <div class="container">
-            <h2>韓語口譯期末考練習系統 — 練習成果存檔報告</h2>
+            <h2>韓譯札記 HanYeok Studio — 練習成果存檔報告</h2>
             <p><strong>使用者:</strong> {current_user.username} | <strong>教材主題:</strong> {topic_title} | <strong>提交時間:</strong> {rec['created_at']}</p>
             <div class="section">
                 <span class="label">AI 評估得分:</span>
@@ -2066,7 +2092,7 @@ def export_single_submission():
                 <span class="label">AI 評估講評與反饋:</span>
                 <div style="line-height: 1.6;">{feedback_display}</div>
             </div>
-            <footer>© 2026 韓語口譯期末考練習系統 All Rights Reserved.</footer>
+            <footer>© 2026 韓譯札記 HanYeok Studio（hangsin.info）All Rights Reserved.</footer>
         </div>
     </body>
     </html>"""
@@ -3718,6 +3744,7 @@ def shadowing_gemini_coach():
 @admin_required
 def admin_dashboard():
     cleanup_expired_submissions_and_files()
+    refresh_all_stale_user_quotas()
     db = get_db()
     cur = db.cursor()
     
@@ -7057,7 +7084,8 @@ def update_user_quota(user_id):
             cur.execute("UPDATE users SET credit_limit = ?, admin_note = ? WHERE id = ?", (new_credit_limit, admin_note, user_id))
         flash('已更新該使用者每日點數上限、權限群組與管理員備註')
     elif action == 'reset_today':
-        cur.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0 WHERE id = ?", (user_id,))
+        today_str = datetime.date.today().isoformat()
+        cur.execute("UPDATE users SET credits_used_today = 0, tokens_used_today = 0, ms_duration_used_today = 0, last_reset_date = ? WHERE id = ?", (today_str, user_id))
         flash('已將今日已用點數與透支歸零')
         
     db.commit()
