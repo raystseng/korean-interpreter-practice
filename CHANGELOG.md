@@ -4,6 +4,15 @@
 
 ---
 
+## [v2.7.2] - 2026-12-27
+
+### 修復線上網頁版題庫可見度（`visibility`／`access_group`）權限隔離
+- **補齊 `User.access_group` 與共用可見度輔助函式**：`User` 與 `load_user()` 正式載入 `access_group`，新增 `_allowed_visibilities_for_current_user()`、`_is_topic_visible_to_current_user()` 與 `_visibility_sql_clause()`，統一三級權限（未登入／`external` → 僅 `public`、`class` → `public` + `class`、`admin` → 全部）。
+- **全面套用至網頁版與預載端點**：於大廳 `/`（含 `exam_stats` 進度統計）、`/api/interpreting/<topic_id>`、`/api/interpreting/segment/<segment_id>`、`/api/shadowing/<topic_id>`、`/api/shadowing/segment/<segment_id>`、`/api/navigate/<mode>/<topic_id>`、`/api/topic_note`、`/api/submit_interpreting`、`/api/submit_shadowing` 與 `/api/public/preload_audio_manifest` 全面補上可見度過濾，未授權存取一律回傳 `403` 或排除於清單外。
+- **補齊回歸測試**：於 `tests/test_ui_and_quota_fixes.py` 新增 `external` / `class` / `admin` 三種身分的網頁端隔離測試。
+
+---
+
 ## [v2.7.1] - 2026-12-27
 
 ### 後台跨日用量即時刷新、品牌更名與全站視覺／無障礙打磨

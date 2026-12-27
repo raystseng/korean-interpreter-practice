@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v2.7.1').strip() or 'v2.7.1'
+APP_VERSION = os.environ.get('APP_VERSION', 'v2.7.2').strip() or 'v2.7.2'
 DESKTOP_MAX_AUDIO_BYTES = 15 * 1024 * 1024
 DESKTOP_PROXY_RATE_MAX_HITS = 12
 DESKTOP_PROXY_RATE_WINDOW_SEC = 60
@@ -105,6 +105,28 @@ def _normalize_visibility(val, default='class'):
 def _normalize_access_group(val, default='class'):
     v = (val or '').strip().lower()
     return v if v in _VALID_ACCESS_GROUPS else default
+
+
+def _allowed_visibilities_for_current_user():
+    """依目前網頁登入身分回傳可見題庫範圍：未登入/external→public、class→public+class、admin→全部。"""
+    if not current_user.is_authenticated:
+        return ('public',)
+    if (getattr(current_user, 'role', '') or '').lower() == 'admin':
+        return ('public', 'class', 'admin')
+    if _normalize_access_group(getattr(current_user, 'access_group', 'class')) == 'class':
+        return ('public', 'class')
+    return ('public',)
+
+
+def _is_topic_visible_to_current_user(visibility):
+    return _normalize_visibility(visibility) in _allowed_visibilities_for_current_user()
+
+
+def _visibility_sql_clause(alias=''):
+    col = f"{alias}.visibility" if alias else "visibility"
+    allowed = list(_allowed_visibilities_for_current_user())
+    placeholders = ','.join('?' for _ in allowed)
+    return f"LOWER(IFNULL(NULLIF(TRIM({col}), ''), 'class')) IN ({placeholders})", allowed
 
 
 @app.context_processor
@@ -386,7 +408,7 @@ def close_connection(exception):
         db.close()
 
 class User(UserMixin):
-    def __init__(self, id, username, role, token_limit, tokens_used_today=0, ms_duration_limit=600, ms_duration_used_today=0, credit_limit=3000, credits_used_today=0, last_reset_date=''):
+    def __init__(self, id, username, role, token_limit, tokens_used_today=0, ms_duration_limit=600, ms_duration_used_today=0, credit_limit=3000, credits_used_today=0, last_reset_date='', access_group='class'):
         self.id = id
         self.username = username
         self.role = role
@@ -397,6 +419,7 @@ class User(UserMixin):
         self.credit_limit = credit_limit
         self.credits_used_today = credits_used_today
         self.last_reset_date = last_reset_date
+        self.access_group = _normalize_access_group(access_group)
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -415,7 +438,8 @@ def load_user(user_id):
             ms_duration_used_today=u['ms_duration_used_today'] if 'ms_duration_used_today' in keys and u['ms_duration_used_today'] is not None else 0,
             credit_limit=u['credit_limit'] if 'credit_limit' in keys and u['credit_limit'] is not None else 3000,
             credits_used_today=u['credits_used_today'] if 'credits_used_today' in keys and u['credits_used_today'] is not None else 0,
-            last_reset_date=u['last_reset_date'] or ''
+            last_reset_date=u['last_reset_date'] or '',
+            access_group=u['access_group'] if 'access_group' in keys and u['access_group'] else 'class'
         )
     return None
 
@@ -796,22 +820,25 @@ def public_preload_audio_manifest():
             seen.add(p)
             urls.append(p)
 
-    # 依題號優先排序，讓前幾題最快完成預載
-    cur.execute("""
+    # 依題號優先排序，並嚴格過濾可見度（未登入與外部帳號僅預載 public 題目音檔）
+    vis_sql, vis_params = _visibility_sql_clause('t')
+    cur.execute(f"""
         SELECT s.audio_path
         FROM interpreting_segments s
         LEFT JOIN interpreting_topics t ON s.topic_id = t.topic_id
+        WHERE {vis_sql}
         ORDER BY CASE WHEN IFNULL(t.question_no, 0) > 0 THEN 0 ELSE 1 END, IFNULL(t.question_no, 0) ASC, s.segment_index ASC
-    """)
+    """, tuple(vis_params))
     for r in cur.fetchall():
         _add(r['audio_path'])
 
-    cur.execute("""
+    cur.execute(f"""
         SELECT s.audio_path, s.male_audio_path
         FROM shadowing_segments s
         LEFT JOIN shadowing_topics t ON s.topic_id = t.topic_id
+        WHERE {vis_sql}
         ORDER BY CASE WHEN IFNULL(t.question_no, 0) > 0 THEN 0 ELSE 1 END, IFNULL(t.question_no, 0) ASC, s.segment_index ASC
-    """)
+    """, tuple(vis_params))
     for r in cur.fetchall():
         _add(r['audio_path'])
         _add(r['male_audio_path'])
@@ -1091,7 +1118,8 @@ def index():
     rem_credits, used_credits, credit_limit = check_and_refresh_user_quota(current_user.id)
     settings = get_system_settings()
     
-    cur.execute("""
+    vis_sql, vis_params = _visibility_sql_clause('t')
+    cur.execute(f"""
         SELECT t.*,
                (SELECT COUNT(*) FROM interpreting_segments s WHERE s.topic_id = t.topic_id) AS segment_count,
                (SELECT COUNT(*) FROM interpreting_submissions sub WHERE sub.topic_id = t.topic_id AND sub.user_id = ? AND sub.is_deleted = 0) AS attempt_count,
@@ -1101,8 +1129,9 @@ def index():
                IFNULL(n.note, '') AS user_note
         FROM interpreting_topics t
         LEFT JOIN user_topic_notes n ON n.topic_id = t.topic_id AND n.user_id = ?
+        WHERE {vis_sql}
         ORDER BY CASE WHEN IFNULL(t.question_no, 0) > 0 THEN 0 ELSE 1 END, t.question_no ASC, t.created_at ASC
-    """, (current_user.id, current_user.id, current_user.id, current_user.id))
+    """, (current_user.id, current_user.id, current_user.id, current_user.id, *vis_params))
     interpreting_topics = []
     for r in cur.fetchall():
         d = dict(r)
@@ -1148,11 +1177,12 @@ def index():
         'overall': calc_dir_stats(interpreting_topics)
     }
     
-    cur.execute("""
+    cur.execute(f"""
         SELECT t.*, (SELECT COUNT(*) FROM shadowing_segments s WHERE s.topic_id = t.topic_id) AS segment_count
         FROM shadowing_topics t
+        WHERE {vis_sql}
         ORDER BY CASE WHEN t.question_no > 0 THEN 0 ELSE 1 END, t.question_no ASC, t.created_at DESC
-    """)
+    """, tuple(vis_params))
     shadowing_topics = []
     for r in cur.fetchall():
         d = dict(r)
@@ -2241,6 +2271,8 @@ def get_interpreting_topic(topic_id):
     topic = cur.fetchone()
     if not topic:
         return jsonify({"success": False, "error": "找不到該口譯題組"}), 404
+    if not _is_topic_visible_to_current_user(topic['visibility'] if 'visibility' in topic.keys() else 'class'):
+        return jsonify({"success": False, "error": "您目前的帳號群組無權限檢視此題目"}), 403
     
     cur.execute("SELECT * FROM interpreting_segments WHERE topic_id = ? ORDER BY segment_index ASC", (topic_id,))
     segments = cur.fetchall()
@@ -2277,6 +2309,13 @@ def save_topic_note():
 
     db = get_db()
     cur = db.cursor()
+    cur.execute("SELECT visibility FROM interpreting_topics WHERE topic_id = ?", (topic_id,))
+    t_vis_row = cur.fetchone()
+    if not t_vis_row:
+        cur.execute("SELECT visibility FROM shadowing_topics WHERE topic_id = ?", (topic_id,))
+        t_vis_row = cur.fetchone()
+    if t_vis_row and not _is_topic_visible_to_current_user(t_vis_row['visibility']):
+        return jsonify({"success": False, "error": "您目前的帳號群組無權限檢視此題目"}), 403
     cur.execute("SELECT is_bookmarked, note FROM user_topic_notes WHERE user_id = ? AND topic_id = ?", (current_user.id, topic_id))
     existing = cur.fetchone()
 
@@ -2311,6 +2350,10 @@ def get_interpreting_segment(segment_id):
     seg = cur.fetchone()
     if not seg:
         return jsonify({"success": False, "error": "找不到該段落"}), 404
+    cur.execute("SELECT visibility FROM interpreting_topics WHERE topic_id = ?", (seg['topic_id'],))
+    t_vis_row = cur.fetchone()
+    if t_vis_row and not _is_topic_visible_to_current_user(t_vis_row['visibility']):
+        return jsonify({"success": False, "error": "您目前的帳號群組無權限檢視此題目"}), 403
         
     cur.execute("SELECT * FROM interpreting_sentences WHERE segment_id = ? ORDER BY order_index ASC", (segment_id,))
     sentences = cur.fetchall()
@@ -2343,6 +2386,8 @@ def get_shadowing_topic(topic_id):
     topic = cur.fetchone()
     if not topic:
         return jsonify({"success": False, "error": "找不到該跟讀題組"}), 404
+    if not _is_topic_visible_to_current_user(topic['visibility'] if 'visibility' in topic.keys() else 'class'):
+        return jsonify({"success": False, "error": "您目前的帳號群組無權限檢視此題目"}), 403
         
     cur.execute("SELECT * FROM shadowing_segments WHERE topic_id = ? ORDER BY segment_index ASC", (topic_id,))
     segments = cur.fetchall()
@@ -2373,6 +2418,10 @@ def get_shadowing_segment(segment_id):
     seg = cur.fetchone()
     if not seg:
         return jsonify({"success": False, "error": "找不到該段落"}), 404
+    cur.execute("SELECT visibility FROM shadowing_topics WHERE topic_id = ?", (seg['topic_id'],))
+    t_vis_row = cur.fetchone()
+    if t_vis_row and not _is_topic_visible_to_current_user(t_vis_row['visibility']):
+        return jsonify({"success": False, "error": "您目前的帳號群組無權限檢視此題目"}), 403
         
     cur.execute("SELECT * FROM shadowing_sentences WHERE segment_id = ? ORDER BY order_index ASC, start_time ASC", (segment_id,))
     sentences = cur.fetchall()
@@ -2390,7 +2439,8 @@ def navigate_topic(mode, current_topic_id):
     
     db = get_db()
     cur = db.cursor()
-    cur.execute(f"SELECT topic_id FROM {table} ORDER BY rowid ASC")
+    vis_sql, vis_params = _visibility_sql_clause()
+    cur.execute(f"SELECT topic_id FROM {table} WHERE {vis_sql} ORDER BY rowid ASC", tuple(vis_params))
     all_topics = [row['topic_id'] for row in cur.fetchall()]
     
     if current_topic_id not in all_topics:
@@ -2734,6 +2784,12 @@ def submit_interpreting():
     
     topic_id = request.form.get('topic_id') or request.form.get('group_id')
     segment_id = request.form.get('segment_id')
+    if topic_id:
+        _vis_cur = get_db().cursor()
+        _vis_cur.execute("SELECT visibility FROM interpreting_topics WHERE topic_id = ?", (topic_id,))
+        _vis_row = _vis_cur.fetchone()
+        if _vis_row and not _is_topic_visible_to_current_user(_vis_row['visibility']):
+            return jsonify({"success": False, "error": "您目前的帳號群組無權限提交此題目"}), 403
     mode_type = request.form.get('mode_type', 'full')
     audio_path = request.form.get('audio_path', '')
     audio_file = request.files.get('audio')
@@ -3519,6 +3575,12 @@ def submit_shadowing():
     
     topic_id = request.form.get('topic_id') or request.form.get('group_id')
     segment_id = request.form.get('segment_id')
+    if topic_id:
+        _vis_cur = get_db().cursor()
+        _vis_cur.execute("SELECT visibility FROM shadowing_topics WHERE topic_id = ?", (topic_id,))
+        _vis_row = _vis_cur.fetchone()
+        if _vis_row and not _is_topic_visible_to_current_user(_vis_row['visibility']):
+            return jsonify({"success": False, "error": "您目前的帳號群組無權限提交此題目"}), 403
     analysis_mode = request.form.get('analysis_mode', 'detailed')
     audio_path = request.form.get('audio_path', '')
     audio_file = request.files.get('audio')

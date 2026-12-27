@@ -211,6 +211,121 @@ class UiAndQuotaFixesTestCase(unittest.TestCase):
         self.assertEqual(row['ms_duration_used_today'], 0)
         self.assertEqual(row['last_reset_date'], today_str)
 
+    def test_web_visibility_isolation_across_external_class_admin(self):
+        conn = self._db_conn()
+        cur = conn.cursor()
+        pw_hash = web_app.generate_password_hash('pw1234')
+        cur.execute(
+            """
+            INSERT INTO users (username, password_hash, role, access_group, credit_limit, credits_used_today, last_reset_date)
+            VALUES (?, ?, 'student', 'external', 3000, 0, ?)
+            """,
+            ('ext_web_user', pw_hash, datetime.date.today().isoformat()),
+        )
+        cur.execute(
+            """
+            INSERT INTO users (username, password_hash, role, access_group, credit_limit, credits_used_today, last_reset_date)
+            VALUES (?, ?, 'student', 'class', 3000, 0, ?)
+            """,
+            ('cls_web_user', pw_hash, datetime.date.today().isoformat()),
+        )
+
+        # 建立 public / class / admin 三種逐步口譯題目與段落
+        interp_segs = {}
+        for vis in ('public', 'class', 'admin'):
+            tid = f'it_{vis}'
+            cur.execute(
+                "INSERT INTO interpreting_topics (topic_id, title, category, direction, question_no, visibility) VALUES (?, ?, '測試', 'zh-to-ko', 1, ?)",
+                (tid, f'口譯-{vis}-標題', vis),
+            )
+            cur.execute(
+                "INSERT INTO interpreting_segments (topic_id, segment_index, audio_path, full_target_text) VALUES (?, 1, ?, 'target')",
+                (tid, f'/static/uploads/it_{vis}.mp3'),
+            )
+            interp_segs[vis] = cur.lastrowid
+
+        # 建立 public / class / admin 三種影子跟讀題目與段落
+        shadow_segs = {}
+        for vis in ('public', 'class', 'admin'):
+            tid = f'sh_{vis}'
+            cur.execute(
+                "INSERT INTO shadowing_topics (topic_id, title, category, question_no, visibility) VALUES (?, ?, '測試', 1, ?)",
+                (tid, f'跟讀-{vis}-標題', vis),
+            )
+            cur.execute(
+                "INSERT INTO shadowing_segments (topic_id, segment_index, audio_path) VALUES (?, 1, ?)",
+                (tid, f'/static/uploads/sh_{vis}.mp3'),
+            )
+            shadow_segs[vis] = cur.lastrowid
+        conn.commit()
+        conn.close()
+
+        # 未登入預載清單僅回傳 public 音檔
+        manifest_anon = self.client.get('/api/public/preload_audio_manifest').get_json()
+        self.assertIn('/static/uploads/it_public.mp3', manifest_anon['urls'])
+        self.assertIn('/static/uploads/sh_public.mp3', manifest_anon['urls'])
+        self.assertNotIn('/static/uploads/it_class.mp3', manifest_anon['urls'])
+        self.assertNotIn('/static/uploads/it_admin.mp3', manifest_anon['urls'])
+        self.assertNotIn('/static/uploads/sh_class.mp3', manifest_anon['urls'])
+        self.assertNotIn('/static/uploads/sh_admin.mp3', manifest_anon['urls'])
+
+        # 外部帳號驗證
+        self._login('ext_web_user', 'pw1234')
+        ext_html = self.client.get('/').get_data(as_text=True)
+        self.assertIn('口譯-public-標題', ext_html)
+        self.assertIn('跟讀-public-標題', ext_html)
+        self.assertNotIn('口譯-class-標題', ext_html)
+        self.assertNotIn('口譯-admin-標題', ext_html)
+        self.assertNotIn('跟讀-class-標題', ext_html)
+        self.assertNotIn('跟讀-admin-標題', ext_html)
+        self.assertIn('逐步口譯題庫 (1)', ext_html)
+        self.assertIn('影子跟讀題庫 (1)', ext_html)
+
+        self.assertEqual(self.client.get('/api/interpreting/it_public').status_code, 200)
+        self.assertEqual(self.client.get('/api/interpreting/it_class').status_code, 403)
+        self.assertEqual(self.client.get('/api/interpreting/it_admin').status_code, 403)
+        self.assertEqual(self.client.get(f"/api/interpreting/segment/{interp_segs['class']}").status_code, 403)
+        self.assertEqual(self.client.get('/api/shadowing/sh_public').status_code, 200)
+        self.assertEqual(self.client.get('/api/shadowing/sh_class').status_code, 403)
+        self.assertEqual(self.client.get('/api/shadowing/sh_admin').status_code, 403)
+        self.assertEqual(self.client.get(f"/api/shadowing/segment/{shadow_segs['admin']}").status_code, 403)
+        self.assertEqual(self.client.post('/api/topic_note', json={'topic_id': 'it_class', 'toggle_bookmark': True}).status_code, 403)
+        self.assertEqual(self.client.post('/api/submit_interpreting', data={'topic_id': 'it_class', 'segment_id': interp_segs['class']}).status_code, 403)
+        self.assertEqual(self.client.post('/api/submit_shadowing', data={'topic_id': 'sh_class', 'segment_id': shadow_segs['class']}).status_code, 403)
+        nav_ext = self.client.get('/api/navigate/interpreting/it_public?dir=next').get_json()
+        self.assertFalse(nav_ext['success'])
+
+        manifest_ext = self.client.get('/api/public/preload_audio_manifest').get_json()
+        self.assertEqual(sorted(manifest_ext['urls']), ['/static/uploads/it_public.mp3', '/static/uploads/sh_public.mp3'])
+
+        # 班級帳號驗證（public + class，不含 admin）
+        self.client.get('/logout')
+        self._login('cls_web_user', 'pw1234')
+        cls_html = self.client.get('/').get_data(as_text=True)
+        self.assertIn('口譯-public-標題', cls_html)
+        self.assertIn('口譯-class-標題', cls_html)
+        self.assertNotIn('口譯-admin-標題', cls_html)
+        self.assertIn('跟讀-public-標題', cls_html)
+        self.assertIn('跟讀-class-標題', cls_html)
+        self.assertNotIn('跟讀-admin-標題', cls_html)
+        self.assertEqual(self.client.get('/api/interpreting/it_class').status_code, 200)
+        self.assertEqual(self.client.get('/api/interpreting/it_admin').status_code, 403)
+        self.assertEqual(self.client.get('/api/shadowing/sh_class').status_code, 200)
+        self.assertEqual(self.client.get('/api/shadowing/sh_admin').status_code, 403)
+        nav_cls = self.client.get('/api/navigate/interpreting/it_public?dir=next').get_json()
+        self.assertTrue(nav_cls['success'])
+        self.assertEqual(nav_cls['target_topic_id'], 'it_class')
+
+        # 管理員驗證（全部可見）
+        self.client.get('/logout')
+        self._login('admin', 'adminpass123')
+        adm_html = self.client.get('/').get_data(as_text=True)
+        self.assertIn('口譯-public-標題', adm_html)
+        self.assertIn('口譯-class-標題', adm_html)
+        self.assertIn('口譯-admin-標題', adm_html)
+        self.assertIn('跟讀-admin-標題', adm_html)
+        self.assertEqual(self.client.get('/api/interpreting/it_admin').status_code, 200)
+
 
 if __name__ == '__main__':
     unittest.main()
