@@ -86,7 +86,7 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 
 IDLE_TIMEOUT_SECONDS = 1800
-APP_VERSION = os.environ.get('APP_VERSION', 'v3.0.2').strip() or 'v3.0.2'
+APP_VERSION = os.environ.get('APP_VERSION', 'v3.1.0').strip() or 'v3.1.0'
 DESKTOP_MAX_AUDIO_BYTES = 15 * 1024 * 1024
 DESKTOP_PROXY_RATE_MAX_HITS = 12
 DESKTOP_PROXY_RATE_WINDOW_SEC = 60
@@ -2082,7 +2082,16 @@ def export_single_submission():
     if mode == 'interpreting':
         score_html = f"<span class='score'>{rec['translation_score']} 分</span>"
     else:
-        score_html = f"<span class='score'>{rec['pronunciation_score']} 分</span> <span style='font-size:15px; color:#64748b; margin-left:15px;'>準確度: {rec['accuracy_score']} 分 | 流暢度: {rec['fluency_score']} 分</span>"
+        comp_disp = '-'
+        pros_disp = '-'
+        try:
+            _wd = json.loads(rec['word_details'] or '{}')
+            if isinstance(_wd, dict):
+                comp_disp = _wd.get('completeness_score', '-')
+                pros_disp = _wd.get('prosody_score', '-')
+        except Exception:
+            pass
+        score_html = f"<span class='score'>{rec['pronunciation_score']} 分</span> <span style='font-size:15px; color:#64748b; margin-left:15px;'>準確度: {rec['accuracy_score']} 分 | 流暢度: {rec['fluency_score']} 分 | 完整度: {comp_disp} 分 | 韻律語調: {pros_disp}{' 分' if isinstance(pros_disp, (int, float)) else ''}</span>"
         
     audio_player_html = f'<audio controls src="data:audio/wav;base64,{audio_base64}" style="width: 100%; margin-top: 10px;"></audio>' if audio_base64 else '<p style="color:#888;">無錄音音檔</p>'
     
@@ -2601,23 +2610,44 @@ def extract_gemini_json(resp_json):
         raise ValueError("模型輸出超過長度上限導致 JSON 截斷")
     raise ValueError("無法解析模型回傳之 JSON 格式")
 
+def _normalize_feedback_text(val):
+    """將模型回傳的講評欄位正規化為單一純文字字串，避免 list/dict 造成前端或切片異常。"""
+    if val is None:
+        return ''
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        parts = []
+        for idx, item in enumerate(val, start=1):
+            if isinstance(item, dict):
+                vals = [str(v).strip() for v in item.values() if v is not None and str(v).strip()]
+                if vals:
+                    parts.append(f"{idx}. " + " — ".join(vals))
+            elif item is not None and str(item).strip():
+                parts.append(str(item).strip())
+        return "\n".join(parts)
+    if isinstance(val, dict):
+        vals = [f"{k}: {str(v).strip()}" for k, v in val.items() if v is not None and str(v).strip()]
+        return "\n".join(vals)
+    return str(val).strip()
+
 def _grade_interpreting_two_stage(wav_full_path, direction, source_ref_text, target_ref_text, settings, is_dry_run=0, estimated_tokens=1000):
     """兩階段隔離口譯評分核心（階段一純音檔盲聽寫＋語調分析、階段二純文字對照評分），供網頁版與桌面代理共用。"""
     direction = 'zh-to-ko' if (direction or '').strip().lower() == 'zh-to-ko' else 'ko-to-zh'
     if direction == 'zh-to-ko':
         step1_prompt = """你是一位嚴謹的韓語語音聽寫與語調分析專家。
 請仔細聆聽這段音檔，完成以下兩項任務，並嚴格以 JSON 回傳：
-1. `spoken_transcript`（韓文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的韓語內容（包含口誤、停頓、重複或中斷；若夾雜中文詞彙請照實寫出）。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸中文未口譯成韓語，請填「（未偵測到有效的韓語口譯內容）」。
-2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，分析說話者的韓語語調高低起伏、抑揚頓挫、情緒態度與語氣張力、連音自然度、語速與停頓節奏，以及口說自信度。
+1. `spoken_transcript`（韓文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的韓語內容，**務必完整保留所有口吃、卡頓、重複字、半截音節與自我修正**（不可自動平滑掉）；若夾雜中文詞彙請照實寫出。若某些音節有明顯口音偏差或發音不標準，請照實際聽感寫出。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸中文未口譯成韓語，請填「（未偵測到有效的韓語口譯內容）」。
+2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，誠實分析說話者的韓語語調高低起伏、抑揚頓挫、情緒態度與語氣張力、連音與音變自然度、語速與停頓節奏、疑似發音偏誤處（若有，請具體舉出聽到的音近表現），以及口說自信度。
 
-請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位。"""
+請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位，兩個欄位值皆須為單一純文字字串。"""
     else:
         step1_prompt = """你是一位嚴謹的繁體中文語音聽寫與語調分析專家。
 請仔細聆聽這段音檔，完成以下兩項任務，並嚴格以 JSON 回傳：
-1. `spoken_transcript`（繁體中文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的繁體中文內容（包含猶豫贅詞如「那個」、「然後」、口誤或自我修正）。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸韓文未口譯成中文，請填「（未偵測到有效的中文口譯內容）」。
-2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，分析說話者的聲音語調起伏、情感溫度、語氣轉折傳達、咬字清晰度、換氣斷句與專業自信度。
+1. `spoken_transcript`（繁體中文逐字稿）：請**逐字誠實聽寫**說話者在音檔中實際說出的繁體中文內容，**務必完整保留所有猶豫贅詞、口吃、重複字、半截詞彙與自我修正**（不可自動平滑掉）。**在不改變實際發音語意的前提下，請依中文語境選擇正確用字，避免產生無意義的同音錯別字**。**絕對不可腦補未說出的句子**；若音檔為空白靜音、純雜音、或說話者只唸韓文未口譯成中文，請填「（未偵測到有效的中文口譯內容）」。
+2. `prosody_feedback`（繁體中文，語調與感情評價）：請直接依據音檔的聲音細節，誠實分析說話者的聲音語調起伏、情感溫度、語氣轉折傳達、咬字清晰度、換氣斷句與專業自信度。
 
-請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位。"""
+請回傳合法 JSON 物件，包含 `spoken_transcript` 與 `prosody_feedback` 兩個欄位，兩個欄位值皆須為單一純文字字串。"""
 
     def build_step2_grading_prompt(spoken_text):
         if direction == 'zh-to-ko':
@@ -2635,14 +2665,16 @@ def _grade_interpreting_two_stage(wav_full_path, direction, source_ref_text, tar
 
 【防呆與誠信評分原則】：
 1. 若逐字稿顯示「（未偵測到有效的韓語口譯內容）」、空白或僅有少數無關詞彙，`translation_score` 必須給予 0 至 20 分，並在 `omission_error` 明確指出未偵測到有效口譯。
-2. 評分配比（滿分 100 分）：訊息完整度與關鍵詞精準度佔 50 分、韓語敬語格式體（하십시오체/해요체）與助詞語法正確度佔 30 分、表達自然度佔 20 分。
+2. **重要（口譯音檔限制）**：本逐字稿來自語音盲聽寫，**絕不可出現「拼寫錯誤」「拼寫筆誤」「打錯字」等字眼**。若逐字稿中出現異常韓字，請判斷是否為「疑似發音偏差／口音誤差」或「語音辨識轉寫誤差」，改以「疑似發音偏差（聽感接近 X，建議確認是否準確發出 Y）」提醒，**切勿將單純發音誤差或轉寫誤差重複當作文法錯誤或漏譯扣分**。
+3. **勿腦補否定語意**：若異常詞彙未出現明確的韓語否定詞幹（如 `안`、`못`、`-지 않-`），切勿將不完整的詞尾或轉寫誤差解讀為否定語意，請直接歸類為語尾不完整或轉寫誤差。
+4. 評分配比（滿分 100 分）：訊息完整度與關鍵詞精準度佔 50 分、韓語敬語格式體（하십시오체/해요체）與助詞語法正確度佔 30 分、表達自然度佔 20 分。
 
-請務必以合法 JSON 物件回傳，除韓語示範詞句與 `polished_text` 使用韓文外，講評欄位一律使用**繁體中文**撰寫，包含下列 5 個欄位：
+請務必以合法 JSON 物件回傳，**所有文字欄位皆須為單一純文字字串，禁止回傳陣列（array）或巢狀物件（object）**（多點建議請用 `1. ...`、`2. ...` 換行呈現）。除韓語示範詞句與 `polished_text` 使用韓文外，講評欄位一律使用**繁體中文**撰寫，包含下列 5 個欄位：
 - translation_score (整數 0-100)
-- omission_error (文字，逐句比對使用者逐字稿與原文／參考譯文之漏譯、誤譯審查；若無漏譯請填「原意傳達完整，無重大漏譯」)
-- grammar_correction (文字，針對使用者逐字稿中的韓語敬語格式體、助詞搭配、句尾時態與中式韓語問題提出具體修正建議)
-- better_vocabulary (文字，推薦更地道、符合正式口譯場合的高級韓語詞彙與慣用搭配，並附繁體中文對照)
-- polished_text (文字，符合正式場合之完整地道韓文示範譯文)"""
+- omission_error (單一字串，**請從第一句逐句核對至最後一句**，特別留意時間、地點、動作詞與邏輯轉折之漏譯或誤譯；若無漏譯請填「原意傳達完整，無重大漏譯」)
+- grammar_correction (單一字串，針對使用者逐字稿中的韓語敬語格式體、助詞搭配、連接詞尾、句尾時態與中式韓語提出具體修正；除單句外，請額外檢查整段是否有重複出現的句型、口吃停頓、半截重複音或過於鬆散的口語銜接。若僅有疑似發音偏差，請另標註「發音提醒」而勿稱為拼寫錯誤)
+- better_vocabulary (單一字串，**請至少提供 4 組**高於基礎口語層次、符合正式口譯場合的高級韓語詞彙或慣用搭配（含正式書面語或精確動詞替換），**避免推薦網路流行語或縮略語**，並附繁體中文對照與簡短適用情境)
+- polished_text (單一字串，符合正式場合之完整地道韓文示範譯文)"""
         return f"""你是一位專業的韓文逐步口譯期末考評審考官。本場口譯方向為【韓翻中】。
 以下提供「使用者口譯錄音的實測逐字稿」，請將其與【原音題目原文（韓文）】及【標準參考譯文（繁體中文）】進行嚴格比對與評分。
 
@@ -2657,14 +2689,15 @@ def _grade_interpreting_two_stage(wav_full_path, direction, source_ref_text, tar
 
 【防呆與誠信評分原則】：
 1. 若逐字稿顯示「（未偵測到有效的中文口譯內容）」、空白或僅有少數無關詞彙，`translation_score` 必須給予 0 至 20 分，並在 `omission_error` 明確指出未偵測到有效口譯。
-2. 評分配比（滿分 100 分）：韓語原音聽解精確度與訊息完整度佔 50 分、中文母語語序通順度與修辭精煉度佔 30 分、語意準確與專業度佔 20 分。
+2. **重要（忽略聽寫同音錯字）**：本逐字稿來自語音盲聽寫，**請務必忽略明顯的中文同音錯別字**，**絕不可將同音錯字視為口誤、漏譯、誤譯或文法錯誤扣分，也不要在講評中糾正這些錯別字**。
+3. 評分配比（滿分 100 分）：韓語原音聽解精確度與訊息完整度佔 50 分、中文母語語序通順度與修辭精煉度佔 30 分、語意準確與專業度佔 20 分。
 
-請務必以合法 JSON 物件回傳，所有欄位一律使用**繁體中文**撰寫（分析韓文原文考點時可附上韓文詞彙對照），包含下列 5 個欄位：
+請務必以合法 JSON 物件回傳，**所有文字欄位皆須為單一純文字字串，禁止回傳陣列（array）或巢狀物件（object）**（多點建議請用 `1. ...`、`2. ...` 換行呈現）。所有欄位一律使用**繁體中文**撰寫（分析韓文原文考點時可附上韓文詞彙對照），包含下列 5 個欄位：
 - translation_score (整數 0-100)
-- omission_error (文字，比對使用者逐字稿與韓文原文／參考譯文之聽解漏譯、誤譯與關鍵語法盲點分析；若完整掌握請填「韓語原音要點完整掌握，無重大漏譯」)
-- grammar_correction (文字，針對使用者逐字稿中的中文句型通順度、韓式中文語序糾正與修辭優化建議)
-- better_vocabulary (文字，推薦更專業精確的繁體中文口譯術語、四字格或正式表達對照)
-- polished_text (文字，潤飾後之典雅流暢繁體中文示範譯文)"""
+- omission_error (單一字串，**請從第一句逐句核對至最後一句**，特別留意時間、地點、動作詞、專有名詞之聽解漏譯、誤譯與過度腦補增譯；若完整掌握請填「韓語原音要點完整掌握，無重大漏譯」)
+- grammar_correction (單一字串，除單句修正外，**請務必檢查整段是否有重複出現的相同句型／詞彙**、過多口語贅詞、口吃卡頓或韓式中文語序，並提供更精煉的替代句型)
+- better_vocabulary (單一字串，**請至少提供 4 組**更專業精確的繁體中文口譯術語、四字格成語或正式得體的在地表達對照，**避免網路流行語或縮略語**，並附韓文原詞與使用情境)
+- polished_text (單一字串，潤飾後之典雅流暢繁體中文示範譯文)"""
 
     if is_dry_run:
         if direction == 'zh-to-ko':
@@ -2757,13 +2790,13 @@ def _grade_interpreting_two_stage(wav_full_path, direction, source_ref_text, tar
         score_val = int(score_val)
 
     ai_feedback_dict = {
-        "spoken_transcript": spoken_transcript,
+        "spoken_transcript": _normalize_feedback_text(spoken_transcript),
         "translation_score": score_val,
-        "omission_error": step2_json.get('omission_error', ''),
-        "grammar_correction": step2_json.get('grammar_correction', ''),
-        "better_vocabulary": step2_json.get('better_vocabulary', ''),
-        "prosody_feedback": prosody_feedback,
-        "polished_text": step2_json.get('polished_text', '')
+        "omission_error": _normalize_feedback_text(step2_json.get('omission_error', '')),
+        "grammar_correction": _normalize_feedback_text(step2_json.get('grammar_correction', '')),
+        "better_vocabulary": _normalize_feedback_text(step2_json.get('better_vocabulary', '')),
+        "prosody_feedback": _normalize_feedback_text(prosody_feedback),
+        "polished_text": _normalize_feedback_text(step2_json.get('polished_text', ''))
     }
     return ai_feedback_dict, (total_in_tokens if total_in_tokens > 0 else int(estimated_tokens)), (total_out_tokens if total_out_tokens > 0 else 400)
 
@@ -3089,9 +3122,10 @@ def parse_azure_speech_assessment(resp_json):
         "words": words_list
     }
 
-def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0):
-    """純運算核心：依據 Azure 發音評測數據產出韓語語音學深度講評，回傳 (coaching_dict, in_tokens, out_tokens)。"""
+def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0, audio_path=None):
+    """純運算核心：依據 Azure 發音評測數據（若有提供音檔則同步進行韓語韻律語調評估）產出深度講評，回傳 (coaching_dict, in_tokens, out_tokens)。"""
     estimated_tokens = 600
+    has_audio = bool(audio_path and os.path.exists(audio_path))
     words = eval_data.get('words', []) if isinstance(eval_data, dict) else []
     weak_words = [w for w in words if float(w.get('score', 100) or 100) < 80 or (w.get('error_type') or 'None') != 'None']
     weak_words_summary = []
@@ -3101,6 +3135,33 @@ def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0
         detail_bracket = f"音節: {s_info}" + (f" | 音素: {p_info}" if p_info else "")
         weak_words_summary.append(f"- 單字: {w.get('word')} (得分 {w.get('score')}分, 狀態: {w.get('error_type')}) [{detail_bracket}]")
     weak_words_text = "\n".join(weak_words_summary) if weak_words_summary else "所有單字發音準確度皆達 80 分以上，無漏讀或誤讀，整體發音表現優異。"
+
+    prosody_raw = eval_data.get('prosody_score')
+    prosody_line = (
+        f"- 韻律語調 (Prosody): {prosody_raw} 分"
+        if isinstance(prosody_raw, (int, float))
+        else "- 韻律語調 (Prosody): Azure 韓語暫不提供，請改由你直接聆聽音檔評分並給出 0-100 整數"
+        if has_audio
+        else "- 韻律語調 (Prosody): 未提供（請勿捏造韻律分數，僅依據流暢度與完整度分析節奏）"
+    )
+
+    audio_task_note = (
+        """
+【韓語韻律語調聽測與評分量表（因已提供真實音檔）】：
+請務必直接聆聽隨附的韓語跟讀音檔，依據下列標準為 `prosody_score` 評定 **0 至 100 的整數分數**，並將聽覺觀察寫入 `overall_critique`：
+1. 語調高低起伏與句尾抑揚頓挫（40 分）：是否符合韓語陳述句、疑問句或感嘆句的自然語調曲線，避免平直機械朗讀感。
+2. 停頓斷句與語流節奏自然度（30 分）：意群切分、換氣時機、長短句快慢節奏是否自然，有無不當卡頓。
+3. 情緒語氣張力與口說自信度（30 分）：語氣是否自然有感情、音量穩定且具說服力。
+"""
+        if has_audio
+        else ""
+    )
+
+    prosody_field_spec = (
+        "- prosody_score (整數 0-100，直接依據音檔與上述韓語韻律量表給分)"
+        if has_audio
+        else "- prosody_score (null，未提供音檔時勿捏造分數)"
+    )
 
     prompt_instruction = f"""你是一位專業的韓語語音學與影子跟讀（Shadowing）指導教師。
 使用者剛完成了韓語影子跟讀錄音，Azure 語音評估模型已完成客觀聲學測量。
@@ -3114,21 +3175,23 @@ def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0
 - 準確度 (Accuracy): {eval_data.get('accuracy_score')} 分
 - 流暢度 (Fluency): {eval_data.get('fluency_score')} 分
 - 完整度 (Completeness): {eval_data.get('completeness_score')} 分
-- 韻律語調 (Prosody): {eval_data.get('prosody_score')} 分
+{prosody_line}
 
 【Azure 模型偵測失分與偏差單字清單】：
 {weak_words_text}
-
+{audio_task_note}
 【審核與防呆規範】：
 1. 請嚴格根據此特定句子的真實韓文詞彙與上述 Azure 測量結果進行分析，切勿憑空捏造原文沒有出現的單字，也不要套用與本句無關的音變規則。
 2. 若所有單字皆達 80 分以上（無低分單字），請於 `weakness_diagnosis` 肯定使用者的發音穩定度，並挑出本句中 1 至 2 個進階韓語音變考點（如連音 연음、硬音化 경음화、鼻音化 비음화、激音化 격음화 或助詞 의 弱化）提醒維持細節，切勿硬挑不存在的發音錯誤。
 3. 若完整度（Completeness）或流暢度（Fluency）明顯偏低（例如低於 60 分），請明確提醒使用者留意漏讀（Omission）、多讀（Insertion）或語流中斷問題。
+4. 標示韓語實際讀音時請一律使用正確純韓文 `[...]`（例如 `[이고슨]`、`[저글]`、`[트키]`、`[대마네]`），**禁止出現中英韓混寫或錯誤拼音**。
 
 【輸出語言與 JSON 欄位規範】：
-請務必以合法的 JSON 物件回傳，除引用韓文單字與音標外，所有分析說明請一律使用**繁體中文**撰寫，並包含下列 3 個欄位：
-- overall_critique (文字，結合流暢度、完整度與韻律語調分數，分析使用者在本句的語流節奏、停頓斷句與韓語抑揚頓挫表現)
-- weakness_diagnosis (文字，針對上述低分單字、音節與音素，依本句語境具體指出口型、舌位、送氣量、收音閉音或韓語音變規則的真實成因)
-- action_plan (文字，提供 2 至 3 條具體可執行的口型發音口訣與下一步跟讀練習建議，包含建議播放速度與練習焦點)
+請務必以合法的 JSON 物件回傳，**所有文字欄位皆須為單一純文字字串，禁止回傳陣列或巢狀物件**（多點請以 `1. ...`、`2. ...` 換行呈現）。除引用韓文單字與音標外，所有分析說明請一律使用**繁體中文**撰寫，並包含下列欄位：
+{prosody_field_spec}
+- overall_critique (單一字串，結合流暢度、完整度與{'音檔實際聽到的韓語語調高低起伏、斷句節奏與情緒語氣' if has_audio else '語流節奏、停頓斷句'}進行深度分析；若未提供音檔且無韻律分數，切勿捏造韻律分數)
+- weakness_diagnosis (單一字串，**請優先歸納出 2 至 3 大類核心音變或發音弱點**（特別留意連音 연음、激音化 격음화、鼻音化 비음화、硬音化 경음화 與屬格助詞 의 弱化），依本句語境具體指出口型、舌位、送氣量與正確純韓文讀音 `[...]`)
+- action_plan (單一字串，提供 2 至 3 條具體可執行的口型發音口訣與下一步跟讀練習建議，包含建議播放速度與練習焦點)
 """
 
     if is_dry_run:
@@ -3140,8 +3203,13 @@ def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0
         return coaching_dict, estimated_tokens, 350
 
     gemini_key = (settings.get('gemini_api_key') or '').strip()
+    parts = [{"text": prompt_instruction}]
+    if has_audio:
+        audio_mime, audio_b64 = prepare_gemini_audio_part(audio_path)
+        parts.append({"inline_data": {"mime_type": audio_mime, "data": audio_b64}})
+
     payload = {
-        "contents": [{"parts": [{"text": prompt_instruction}]}],
+        "contents": [{"parts": parts}],
         "generationConfig": {
             "temperature": 0.2,
             "responseMimeType": "application/json",
@@ -3150,7 +3218,21 @@ def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0
         }
     }
     resp_json = call_gemini_generate_content(gemini_key, payload, timeout=90, preferred_model=settings.get('gemini_model', 'gemini-3.8-flash'))
-    coaching_dict = extract_gemini_json(resp_json)
+    raw_coaching = extract_gemini_json(resp_json)
+    pros_val = None
+    if has_audio and raw_coaching.get('prosody_score') is not None:
+        try:
+            pv = int(round(float(str(raw_coaching.get('prosody_score')).replace('分', '').strip())))
+            pros_val = max(0, min(100, pv))
+        except Exception:
+            pros_val = None
+    coaching_dict = {
+        "overall_critique": _normalize_feedback_text(raw_coaching.get('overall_critique', '')),
+        "weakness_diagnosis": _normalize_feedback_text(raw_coaching.get('weakness_diagnosis', '')),
+        "action_plan": _normalize_feedback_text(raw_coaching.get('action_plan', '')),
+    }
+    if pros_val is not None:
+        coaching_dict["prosody_score"] = pros_val
     usage_meta = resp_json.get('usageMetadata', {})
     in_tokens = int(usage_meta.get('promptTokenCount') or estimated_tokens)
     out_tokens = int(usage_meta.get('candidatesTokenCount') or 0) + int(usage_meta.get('thoughtsTokenCount') or 0)
@@ -3159,7 +3241,7 @@ def _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=0
     return coaching_dict, in_tokens, out_tokens
 
 
-def generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, allow_bundle_overdraft=False):
+def generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, allow_bundle_overdraft=False, audio_path=None):
     rem_credits, used_credits, credit_limit = check_and_refresh_user_quota(current_user.id)
     if not allow_bundle_overdraft and not is_dry_run and credit_limit >= 0 and rem_credits <= 0:
         return None, f"今日剩餘點數不足（目前剩餘 {rem_credits} 點），已暫停使用，隔日將自動恢復額度。"
@@ -3174,7 +3256,7 @@ def generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run
         return None, err_msg
 
     try:
-        coaching_dict, in_tokens, out_tokens = _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=is_dry_run)
+        coaching_dict, in_tokens, out_tokens = _run_shadowing_gemini_coach_core(eval_data, ref_text, settings, is_dry_run=is_dry_run, audio_path=audio_path)
         if not is_dry_run:
             set_api_error_flag('gemini', '')
     except urllib.error.HTTPError as e:
@@ -3699,11 +3781,13 @@ def submit_shadowing():
     
     coach_credits = 0
     if analysis_mode == 'detailed':
-        coaching_dict, coach_err = generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, allow_bundle_overdraft=True)
+        coaching_dict, coach_err = generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, allow_bundle_overdraft=True, audio_path=phys_audio_path)
         if coach_err:
             return jsonify({"success": False, "error": coach_err}), 400
         if isinstance(coaching_dict, dict):
             coach_credits = int(coaching_dict.pop('_credits_cost', 0) or 0)
+            if isinstance(coaching_dict.get('prosody_score'), (int, float)):
+                eval_data['prosody_score'] = int(round(coaching_dict['prosody_score']))
         eval_data['gemini_coaching'] = coaching_dict
 
     sub_credits_cost = (0 if is_dry_run else ms_credits) + coach_credits
@@ -3755,21 +3839,30 @@ def shadowing_gemini_coach():
         rows = cur.fetchall()
         ref_text = " ".join([r['source_text'] for r in rows])
 
-    coaching, err = generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db)
-    if err:
-        return jsonify({"success": False, "error": err}), 400
-
-    coach_credits = 0
-    if isinstance(coaching, dict):
-        coach_credits = int(coaching.pop('_credits_cost', 0) or 0)
-
-    # 更新最近一筆該題練習紀錄
+    # 先取得最近一筆該題練習紀錄，若有音檔則傳入 Gemini 進行韓語韻律語調評估
     cur.execute("""
-        SELECT id, word_details, IFNULL(credits_cost, 0) AS credits_cost FROM shadowing_submissions 
+        SELECT id, audio_path, word_details, IFNULL(credits_cost, 0) AS credits_cost FROM shadowing_submissions 
         WHERE user_id = ? AND topic_id = ? AND segment_id = ? AND is_deleted = 0
         ORDER BY created_at DESC LIMIT 1
     """, (current_user.id, topic_id, segment_id))
     latest = cur.fetchone()
+    latest_audio_phys = None
+    if latest and latest['audio_path']:
+        cand_phys = os.path.join(app.root_path, str(latest['audio_path']).lstrip('/'))
+        if os.path.exists(cand_phys):
+            latest_audio_phys = cand_phys
+
+    coaching, err = generate_shadowing_gemini_coaching(eval_data, ref_text, topic_id, is_dry_run, settings, current_user, cur, db, audio_path=latest_audio_phys)
+    if err:
+        return jsonify({"success": False, "error": err}), 400
+
+    coach_credits = 0
+    coach_prosody = None
+    if isinstance(coaching, dict):
+        coach_credits = int(coaching.pop('_credits_cost', 0) or 0)
+        if isinstance(coaching.get('prosody_score'), (int, float)):
+            coach_prosody = int(round(coaching['prosody_score']))
+
     if latest:
         try:
             curr_wd = json.loads(latest['word_details'] or '[]')
@@ -3780,6 +3873,8 @@ def shadowing_gemini_coach():
             words_list = eval_data.get('words', [])
             comp_val = eval_data.get('completeness_score', '-')
             pros_val = eval_data.get('prosody_score', '-')
+        if coach_prosody is not None:
+            pros_val = coach_prosody
         new_wd = {
             "words": words_list,
             "completeness_score": comp_val,
@@ -8159,8 +8254,10 @@ def api_desktop_proxy_shadowing():
         if analysis_mode == 'detailed':
             active_service = 'gemini'
             coaching_dict, in_tok, out_tok = _run_shadowing_gemini_coach_core(
-                eval_data, reference_text, settings, is_dry_run=is_dry_run
+                eval_data, reference_text, settings, is_dry_run=is_dry_run, audio_path=tmp_wav
             )
+            if isinstance(coaching_dict, dict) and isinstance(coaching_dict.get('prosody_score'), (int, float)):
+                eval_data['prosody_score'] = int(round(coaching_dict['prosody_score']))
             coach_actual = max(
                 1,
                 math.ceil(
